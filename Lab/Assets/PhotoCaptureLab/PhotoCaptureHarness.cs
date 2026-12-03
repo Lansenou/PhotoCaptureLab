@@ -15,6 +15,7 @@ namespace PhotoCaptureLab
     ///   -pclRepair 0|1                       resilient repair of poisoned native state (default 1)
     ///   -pclSkipInUse 0|1                    resilient skip while Windows reports another app on the camera (default 1)
     ///   -pclRetrySeconds N                   retry interval (default 5)
+    ///   -pclSettleSeconds N                  resilient wait between start and take (default 0)
     ///   -pclQuitAfter N                      quit after N seconds
     /// "naive" is the reported pattern: create, start, take photo, then stop and dispose in a
     /// finally, recreating a new PhotoCapture on every attempt.
@@ -39,7 +40,13 @@ namespace PhotoCaptureLab
         void Awake()
         {
             m_Resilient.Log = Print;
-            m_Resilient.StageChanged += stage => Print("stage " + stage);
+            var mainThread = System.Threading.Thread.CurrentThread.ManagedThreadId;
+            m_Resilient.StageChanged += stage =>
+                Print($"stage {stage} mainThread={System.Threading.Thread.CurrentThread.ManagedThreadId == mainThread}");
+            if (float.TryParse(Arg("-pclSettleSeconds"), out var settle))
+            {
+                m_Resilient.SettleTime = TimeSpan.FromSeconds(settle);
+            }
             Print($"Unity {Application.unityVersion} {(Application.isEditor ? "Editor" : "Player")} {PhotoCaptureNativeState.Read()}");
             Print("camera in use by: [" + string.Join(", ", CameraUsage.OtherAppsUsingCamera()) + "]");
             m_Resilient.RepairNativeState = Arg("-pclRepair") != "0";
@@ -167,12 +174,31 @@ namespace PhotoCaptureLab
             Print("resilient: " + outcome + " | " + PhotoCaptureNativeState.Read());
         }
 
+        /// <summary>Mean Rec. 601 luma, 0-255, of every 16th BGRA32 pixel; -1 for other formats.</summary>
+        static double MeanLuma(PhotoCaptureFrame frame)
+        {
+            if (frame.pixelFormat != CapturePixelFormat.BGRA32)
+            {
+                return -1;
+            }
+            var bytes = new List<byte>(frame.dataLength);
+            frame.CopyRawImageDataIntoBuffer(bytes);
+            double sum = 0;
+            var count = 0;
+            for (var i = 0; i + 3 < bytes.Count; i += 64)
+            {
+                sum += 0.114 * bytes[i] + 0.587 * bytes[i + 1] + 0.299 * bytes[i + 2];
+                count++;
+            }
+            return count > 0 ? sum / count : -1;
+        }
+
         void OnFrame(PhotoCaptureFrame frame)
         {
             m_LastPhoto = m_LastPhoto != null ? m_LastPhoto : new Texture2D(2, 2, TextureFormat.BGRA32, false);
             frame.UploadImageDataToTexture(m_LastPhoto);
             var pose = frame.hasLocationData && frame.TryGetCameraToWorldMatrix(out var cameraToWorld) ? cameraToWorld.ToString("F3") : "none";
-            Print($"frame: {m_LastPhoto.width}x{m_LastPhoto.height} format={frame.pixelFormat} bytes={frame.dataLength} cameraToWorld={pose}");
+            Print($"frame: {m_LastPhoto.width}x{m_LastPhoto.height} format={frame.pixelFormat} bytes={frame.dataLength} cameraToWorld={pose} meanLuma={MeanLuma(frame):F1}");
         }
 
         async Task RetryLoopAsync()

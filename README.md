@@ -56,8 +56,10 @@ arrives, so every callback needs a timeout.
   times out every callback, stops only after a successful start, decodes
   HRESULTs, and checks for and repairs the stuck state after `Dispose`.
   `StageChanged` reports each step (`Creating`, `StartingPhotoMode`,
-  `TakingPhoto`, ... `Done`) on the calling thread. `CallbackTimeout` bounds
-  each native callback; pass a `CancellationToken` to bound the whole capture.
+  `Settling`, `TakingPhoto`, ... `Done`) on the calling thread, so a call from
+  Unity's main thread can set UI text directly. `SettleTime` (default 0) waits
+  between a successful start and the photo. `CallbackTimeout` bounds each
+  native callback; pass a `CancellationToken` to bound the whole capture.
 - `PhotoCaptureNativeState.cs`: reads the two globals, and writes state 3 only
   when no instance owns photo mode and the state is not idle.
 - `PhotoCaptureGuardScan.cs`: finds the two globals in the loaded Unity module,

@@ -25,6 +25,7 @@ namespace PhotoCaptureLab
         CheckingCameraUsage,
         Creating,
         StartingPhotoMode,
+        Settling,
         TakingPhoto,
         StoppingPhotoMode,
         Disposing,
@@ -71,6 +72,13 @@ namespace PhotoCaptureLab
         public bool RepairNativeState = true;
         public bool SkipWhenCameraInUse = true;
         public TimeSpan CallbackTimeout = TimeSpan.FromSeconds(10);
+
+        /// <summary>
+        /// Wait between a successful StartPhotoModeAsync and TakePhotoAsync, so exposure, focus and
+        /// white balance can settle. Reported as CaptureStage.Settling; cancellation ends it early,
+        /// and photo mode is still stopped.
+        /// </summary>
+        public TimeSpan SettleTime = TimeSpan.Zero;
         public Action<string> Log = Debug.Log;
 
         /// <summary>
@@ -213,6 +221,11 @@ namespace PhotoCaptureLab
                 }
                 started = true;
 
+                if (SettleTime > TimeSpan.Zero)
+                {
+                    Report(CaptureStage.Settling);
+                    await Task.Delay(SettleTime, cancellationToken);
+                }
                 Report(CaptureStage.TakingPhoto);
                 var photo = await Callback<PhotoCapture.PhotoCaptureResult>(
                     done => capture.TakePhotoAsync((r, frame) =>
