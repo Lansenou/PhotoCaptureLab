@@ -48,7 +48,11 @@ arrives, so every callback needs a timeout.
 ## What is in Lab/Assets/PhotoCaptureLab
 
 - `ResilientPhotoCapture.cs`: `CaptureFrameAsync(frame => ...)` hands you the
-  `PhotoCaptureFrame` while photo mode runs. It captures one photo at a time,
+  `PhotoCaptureFrame` while photo mode runs.
+  `CaptureFrameAsync(cameraParameters, frame => ..., showHolograms)` takes your
+  `CameraParameters` unchanged, except that a zero resolution becomes the
+  highest supported one. `CaptureOutcome.Parameters` returns the parameters
+  actually used. It captures one photo at a time,
   times out every callback, stops only after a successful start, decodes
   HRESULTs, and checks for and repairs the stuck state after `Dispose`.
 - `PhotoCaptureNativeState.cs`: reads the two globals, and writes state 3 only

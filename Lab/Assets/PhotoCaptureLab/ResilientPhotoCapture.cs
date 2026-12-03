@@ -20,11 +20,13 @@ namespace PhotoCaptureLab
     {
         public CaptureStatus Status;
         public long StartHResult, CaptureHResult, StopHResult;
+        /// <summary>The parameters passed to StartPhotoModeAsync, with any zero resolution already filled in.</summary>
+        public CameraParameters Parameters;
         public bool RepairedNativeState;
         public string Detail;
 
         public override string ToString() =>
-            $"{Status} start={Hr.Describe(StartHResult)} capture={Hr.Describe(CaptureHResult)} stop={Hr.Describe(StopHResult)}"
+            $"{Status} {Parameters.cameraResolutionWidth}x{Parameters.cameraResolutionHeight} {Parameters.pixelFormat} start={Hr.Describe(StartHResult)} capture={Hr.Describe(CaptureHResult)} stop={Hr.Describe(StopHResult)}"
             + (RepairedNativeState ? " repaired-native-state" : "") + (Detail != null ? " " + Detail : "");
     }
 
@@ -56,8 +58,20 @@ namespace PhotoCaptureLab
         /// (UploadImageDataToTexture, CopyRawImageDataIntoBuffer, TryGetCameraToWorldMatrix,
         /// TryGetProjectionMatrix). onFrame runs on the main thread; an exception from it is
         /// recorded in Detail and does not skip stop or dispose.
+        /// Uses the highest supported resolution, BGRA32, and no holograms.
         /// </summary>
-        public async Task<CaptureOutcome> CaptureFrameAsync(Action<PhotoCaptureFrame> onFrame)
+        public Task<CaptureOutcome> CaptureFrameAsync(Action<PhotoCaptureFrame> onFrame) =>
+            CaptureFrameAsync(new CameraParameters { hologramOpacity = 0f, pixelFormat = CapturePixelFormat.BGRA32 }, onFrame);
+
+        /// <summary>
+        /// CaptureFrameAsync with your CameraParameters, passed unchanged to StartPhotoModeAsync,
+        /// except that a zero cameraResolutionWidth or cameraResolutionHeight is replaced by the
+        /// highest supported resolution. Build them with an initializer, not
+        /// new CameraParameters(WebCamMode): that constructor calls SupportedResolutions.First()
+        /// and throws when no camera is present. showHolograms goes to PhotoCapture.CreateAsync; on
+        /// HoloLens also set hologramOpacity above 0 to see holograms in the photo.
+        /// </summary>
+        public async Task<CaptureOutcome> CaptureFrameAsync(CameraParameters parameters, Action<PhotoCaptureFrame> onFrame, bool showHolograms = false)
         {
             if (onFrame == null)
             {
@@ -66,7 +80,7 @@ namespace PhotoCaptureLab
             await s_Gate.WaitAsync();
             try
             {
-                return await CaptureLockedAsync(onFrame);
+                return await CaptureLockedAsync(parameters, showHolograms, onFrame);
             }
             finally
             {
@@ -86,9 +100,9 @@ namespace PhotoCaptureLab
             return (outcome, outcome.Status == CaptureStatus.Captured ? texture : null);
         }
 
-        async Task<CaptureOutcome> CaptureLockedAsync(Action<PhotoCaptureFrame> onFrame)
+        async Task<CaptureOutcome> CaptureLockedAsync(CameraParameters parameters, bool showHolograms, Action<PhotoCaptureFrame> onFrame)
         {
-            var outcome = new CaptureOutcome();
+            var outcome = new CaptureOutcome { Parameters = parameters };
             if (!EnsureNotPoisoned(outcome, "before create"))
             {
                 return outcome;
@@ -110,11 +124,17 @@ namespace PhotoCaptureLab
                 outcome.Detail = "PhotoCapture.SupportedResolutions is empty";
                 return outcome;
             }
+            if (parameters.cameraResolutionWidth == 0 || parameters.cameraResolutionHeight == 0)
+            {
+                parameters.cameraResolutionWidth = resolution.width;
+                parameters.cameraResolutionHeight = resolution.height;
+            }
+            outcome.Parameters = parameters;
 
             PhotoCapture capture;
             try
             {
-                capture = await Callback<PhotoCapture>(done => PhotoCapture.CreateAsync(false, c => done(c)), "CreateAsync");
+                capture = await Callback<PhotoCapture>(done => PhotoCapture.CreateAsync(showHolograms, c => done(c)), "CreateAsync");
             }
             catch (TimeoutException e)
             {
@@ -132,13 +152,6 @@ namespace PhotoCaptureLab
             var started = false;
             try
             {
-                var parameters = new CameraParameters(WebCamMode.PhotoMode)
-                {
-                    hologramOpacity = 0f,
-                    cameraResolutionWidth = resolution.width,
-                    cameraResolutionHeight = resolution.height,
-                    pixelFormat = CapturePixelFormat.BGRA32,
-                };
                 var start = await Callback<PhotoCapture.PhotoCaptureResult>(
                     done => capture.StartPhotoModeAsync(parameters, r => done(r)), "StartPhotoModeAsync");
                 outcome.StartHResult = start.hResult;
