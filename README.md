@@ -75,7 +75,9 @@ arrives, so every callback needs a timeout.
 - `HeadSteadiness.cs`: `WaitUntilSteadyAsync(head, steadyFor, maxDegrees,
   maxMeters, giveUpAfter)` for `Settle`. It checks the pose once per frame,
   restarts the countdown when the head moves past either limit, and returns
-  false at `giveUpAfter`. With a simulated head turning at 30 deg/s, 3 s steady:
+  false at `giveUpAfter`. Its `progress` callback gets 0..1 every frame for a
+  loader bar, back to 0 when the head moves. `CaptureText.cs` turns stages and
+  results into short status text (`stage.ToDisplayText()`). With a simulated head turning at 30 deg/s, 3 s steady:
   no turn took the photo after 3.00 s, a 2 s turn after 4.94 s, and a
   continuous turn returned `NotSteady` at 10 s.
 - `CameraUsage.cs`: asks Windows' camera consent store which apps are

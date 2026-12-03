@@ -12,11 +12,13 @@ namespace PhotoCaptureLab
         /// Completes true once head has stayed within maxDegrees and maxMeters of one pose for
         /// steadyFor. Moving past either limit restarts the countdown from the new pose. Completes
         /// false when giveUpAfter passes first. Polls once per frame, so call it from Unity's main
-        /// thread. remaining, if set, gets the seconds left in the current countdown every frame,
-        /// for a UI countdown. Cancellation throws OperationCanceledException.
+        /// thread. progress, if set, gets 0..1 every frame: the share of steadyFor held so far,
+        /// back to 0 when the head moves, 1 just before returning true. Use it for a loader bar
+        /// (slider.value = p) or a countdown ((1 - p) * steadyFor). Cancellation throws
+        /// OperationCanceledException.
         /// </summary>
         public static async Task<bool> WaitUntilSteadyAsync(Transform head, TimeSpan steadyFor, float maxDegrees, float maxMeters,
-            TimeSpan giveUpAfter, CancellationToken cancellationToken = default, Action<float> remaining = null)
+            TimeSpan giveUpAfter, CancellationToken cancellationToken = default, Action<float> progress = null)
         {
             if (head == null)
             {
@@ -36,9 +38,9 @@ namespace PhotoCaptureLab
                     anchorPosition = head.position;
                     anchorRotation = head.rotation;
                 }
-                var left = (float)steadyFor.TotalSeconds - (now - anchorTime);
-                remaining?.Invoke(Mathf.Max(0f, left));
-                if (left <= 0f)
+                var held = steadyFor > TimeSpan.Zero ? Mathf.Clamp01((now - anchorTime) / (float)steadyFor.TotalSeconds) : 1f;
+                progress?.Invoke(held);
+                if (held >= 1f)
                 {
                     return true;
                 }

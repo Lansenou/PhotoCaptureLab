@@ -46,7 +46,7 @@ namespace PhotoCaptureLab
             m_Resilient.Log = Print;
             var mainThread = System.Threading.Thread.CurrentThread.ManagedThreadId;
             m_Resilient.StageChanged += stage =>
-                Print($"stage {stage} mainThread={System.Threading.Thread.CurrentThread.ManagedThreadId == mainThread}");
+                Print($"stage {stage} \"{stage.ToDisplayText()}\" mainThread={System.Threading.Thread.CurrentThread.ManagedThreadId == mainThread}");
             if (float.TryParse(Arg("-pclSettleSeconds"), out var settle))
             {
                 m_Resilient.SettleTime = TimeSpan.FromSeconds(settle);
@@ -95,9 +95,15 @@ namespace PhotoCaptureLab
             {
                 var begin = Time.realtimeSinceStartup;
                 var beginFrame = Time.frameCount;
+                var resets = 0;
+                var last = 0f;
                 var steady = await HeadSteadiness.WaitUntilSteadyAsync(m_Head, TimeSpan.FromSeconds(steadySeconds), 2f, 0.03f,
-                    TimeSpan.FromSeconds(10), ct);
-                Print($"steady={steady} after {Time.realtimeSinceStartup - begin:F2} s, {Time.frameCount - beginFrame} frames");
+                    TimeSpan.FromSeconds(10), ct, p =>
+                    {
+                        resets += p < last ? 1 : 0;
+                        last = p;
+                    });
+                Print($"steady={steady} after {Time.realtimeSinceStartup - begin:F2} s, {Time.frameCount - beginFrame} frames, progress resets={resets} last={last:F2}");
                 return steady;
             };
         }
@@ -213,7 +219,7 @@ namespace PhotoCaptureLab
         async Task ResilientAsync()
         {
             var outcome = await m_Resilient.CaptureFrameAsync(OnFrame);
-            Print("resilient: " + outcome + " | " + PhotoCaptureNativeState.Read());
+            Print($"resilient: {outcome} \"{outcome.ToDisplayText()}\" | {PhotoCaptureNativeState.Read()}");
         }
 
         /// <summary>Mean Rec. 601 luma, 0-255, of every 16th BGRA32 pixel; -1 for other formats.</summary>
