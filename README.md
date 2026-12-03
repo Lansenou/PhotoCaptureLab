@@ -89,8 +89,23 @@ use a different code shape, and the scan correctly reports them as Unsupported.
 - Verified: compile on 6000.3.28f1 and UWP 2022.3.32f1; the in-process scan finds
   the globals in a Win64 player, and a forced poison (state 0, no owner) is
   repaired back to 3.
-- Not yet verified: a live run with a camera held by another app, the real
-  contention HRESULT, the repair restoring capture, and anything on a HoloLens 2.
+- Verified live, 6000.3.28f1 Win64 development Mono player, Logitech C920, with
+  the Windows Camera app holding the camera:
+  - `StartPhotoModeAsync` succeeds (S_OK): Frame Server shares the camera. Then
+    `TakePhotoAsync` and `StopPhotoModeAsync` never call back. No error HRESULT
+    arrives; contention shows up as hung callbacks.
+  - After the timeouts and `Dispose`, the state is 2 (stopping) with no owner.
+    With the repair off it stays that way for the life of the process, even
+    after the Camera app closes.
+  - With the repair on, `retry` failed twice with Timeout while the Camera app
+    was open, repaired 2 -> 3 each time, and captured 2304x1536 BGRA32 on the
+    first attempt after the Camera app closed.
+  - A fresh instance's `StartPhotoModeAsync` and `StopPhotoModeAsync` return
+    0x80004005 while the state is stuck, as the disassembly predicted.
+  - With `SkipWhenCameraInUse` on (the default), the wrapper reports
+    CameraUnavailable from the consent store instead of waiting 20 s for the
+    hung callbacks.
+- Not yet verified: anything on a HoloLens 2.
 
 ## HRESULTs
 
