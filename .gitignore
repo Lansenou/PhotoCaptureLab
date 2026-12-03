@@ -1,0 +1,16 @@
+# Unity
+Lab/[Ll]ibrary/
+Lab/[Tt]emp/
+Lab/[Ll]ogs/
+Lab/[Oo]bj/
+Lab/UserSettings/
+Lab/*.csproj
+Lab/*.sln
+Build/
+_uwpcheck/
+
+# Analysis tools: keep the scripts, not their environment or output.
+# Decompiled Unity source and disassembly dumps are derived from Unity's binaries.
+_tools/*
+!_tools/*.py
+__pycache__/

@@ -1,0 +1,282 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using UnityEngine;
+using UnityEngine.Windows.WebCam;
+
+namespace PhotoCaptureLab
+{
+    /// <summary>
+    /// Repro and recovery harness. Spawns itself in any scene.
+    /// Buttons, or command line for a player run:
+    ///   -pclScenario naive|resilient|retry   run once at startup (retry loops until a photo lands)
+    ///   -pclScenario selftest                camera-free check of the decoded state machine (needs CreateAsync to call back)
+    ///   -pclRepair 0|1                       resilient repair of poisoned native state (default 1)
+    ///   -pclSkipInUse 0|1                    resilient skip while Windows reports another app on the camera (default 1)
+    ///   -pclRetrySeconds N                   retry interval (default 5)
+    ///   -pclQuitAfter N                      quit after N seconds
+    /// "naive" is the reported pattern: create, start, take photo, then stop and dispose in a
+    /// finally, recreating a new PhotoCapture on every attempt.
+    /// </summary>
+    public sealed class PhotoCaptureHarness : MonoBehaviour
+    {
+        readonly List<string> m_Lines = new List<string>();
+        readonly ResilientPhotoCapture m_Resilient = new ResilientPhotoCapture();
+        Texture2D m_LastPhoto;
+        bool m_Busy, m_Retrying;
+        float m_RetrySeconds = 5f;
+        Vector2 m_Scroll;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+        static void Spawn()
+        {
+            var go = new GameObject(nameof(PhotoCaptureHarness));
+            DontDestroyOnLoad(go);
+            go.AddComponent<PhotoCaptureHarness>();
+        }
+
+        void Awake()
+        {
+            m_Resilient.Log = Print;
+            Print($"Unity {Application.unityVersion} {(Application.isEditor ? "Editor" : "Player")} {PhotoCaptureNativeState.Read()}");
+            Print("camera in use by: [" + string.Join(", ", CameraUsage.OtherAppsUsingCamera()) + "]");
+            m_Resilient.RepairNativeState = Arg("-pclRepair") != "0";
+            m_Resilient.SkipWhenCameraInUse = Arg("-pclSkipInUse") != "0";
+            if (float.TryParse(Arg("-pclRetrySeconds"), out var seconds))
+            {
+                m_RetrySeconds = seconds;
+            }
+            if (float.TryParse(Arg("-pclQuitAfter"), out var quit))
+            {
+                Invoke(nameof(Quit), quit);
+            }
+            switch (Arg("-pclScenario"))
+            {
+                case "naive": Run(NaiveAsync()); break;
+                case "resilient": Run(ResilientAsync()); break;
+                case "retry": Run(RetryLoopAsync()); break;
+                case "selftest": Run(SelfTestAsync()); break;
+            }
+        }
+
+        void Quit()
+        {
+            Print("quit " + PhotoCaptureNativeState.Read());
+            Application.Quit();
+        }
+
+        static string Arg(string name)
+        {
+            var args = Environment.GetCommandLineArgs();
+            var i = Array.IndexOf(args, name);
+            return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+        }
+
+        void Print(string line)
+        {
+            line = $"{DateTime.Now:HH:mm:ss.fff} {line}";
+            Debug.Log("[PCL] " + line);
+            m_Lines.Add(line);
+            if (m_Lines.Count > 200)
+            {
+                m_Lines.RemoveAt(0);
+            }
+            m_Scroll.y = float.MaxValue;
+        }
+
+        async void Run(Task work)
+        {
+            if (m_Busy)
+            {
+                Print("busy");
+                return;
+            }
+            m_Busy = true;
+            try
+            {
+                await work;
+            }
+            catch (Exception e)
+            {
+                Print("EXCEPTION " + e);
+            }
+            finally
+            {
+                m_Busy = false;
+            }
+        }
+
+        async Task NaiveAsync()
+        {
+            Print("naive: begin " + PhotoCaptureNativeState.Read());
+            var created = new TaskCompletionSource<PhotoCapture>();
+            PhotoCapture.CreateAsync(false, c => created.TrySetResult(c));
+            var capture = await WithTimeout(created.Task, "CreateAsync");
+            if (capture == null)
+            {
+                Print("naive: CreateAsync returned null");
+                return;
+            }
+            var resolution = PhotoCapture.SupportedResolutions.OrderByDescending(r => r.width * r.height).First();
+            try
+            {
+                var started = new TaskCompletionSource<PhotoCapture.PhotoCaptureResult>();
+                capture.StartPhotoModeAsync(new CameraParameters(WebCamMode.PhotoMode)
+                {
+                    hologramOpacity = 0f,
+                    cameraResolutionWidth = resolution.width,
+                    cameraResolutionHeight = resolution.height,
+                    pixelFormat = CapturePixelFormat.BGRA32,
+                }, r => started.TrySetResult(r));
+                var start = await WithTimeout(started.Task, "StartPhotoModeAsync");
+                Print($"naive: start {Hr.Describe(start.hResult)} {PhotoCaptureNativeState.Read()}");
+                if (!start.success)
+                {
+                    return;
+                }
+                var taken = new TaskCompletionSource<PhotoCapture.PhotoCaptureResult>();
+                capture.TakePhotoAsync((r, f) =>
+                {
+                    if (r.success)
+                    {
+                        m_LastPhoto = m_LastPhoto != null ? m_LastPhoto : new Texture2D(resolution.width, resolution.height, TextureFormat.BGRA32, false);
+                        f.UploadImageDataToTexture(m_LastPhoto);
+                    }
+                    f?.Dispose();
+                    taken.TrySetResult(r);
+                });
+                var photo = await WithTimeout(taken.Task, "TakePhotoAsync");
+                Print($"naive: photo {Hr.Describe(photo.hResult)} {PhotoCaptureNativeState.Read()}");
+            }
+            finally
+            {
+                var stopped = new TaskCompletionSource<PhotoCapture.PhotoCaptureResult>();
+                capture.StopPhotoModeAsync(r => stopped.TrySetResult(r));
+                var stop = await WithTimeout(stopped.Task, "StopPhotoModeAsync");
+                Print($"naive: stop {Hr.Describe(stop.hResult)} {PhotoCaptureNativeState.Read()}");
+                capture.Dispose();
+                Print("naive: disposed " + PhotoCaptureNativeState.Read());
+            }
+        }
+
+        async Task ResilientAsync()
+        {
+            var outcome = await m_Resilient.CaptureFrameAsync(OnFrame);
+            Print("resilient: " + outcome + " | " + PhotoCaptureNativeState.Read());
+        }
+
+        void OnFrame(PhotoCaptureFrame frame)
+        {
+            m_LastPhoto = m_LastPhoto != null ? m_LastPhoto : new Texture2D(2, 2, TextureFormat.BGRA32, false);
+            frame.UploadImageDataToTexture(m_LastPhoto);
+            var pose = frame.hasLocationData && frame.TryGetCameraToWorldMatrix(out var cameraToWorld) ? cameraToWorld.ToString("F3") : "none";
+            Print($"frame: {m_LastPhoto.width}x{m_LastPhoto.height} format={frame.pixelFormat} bytes={frame.dataLength} cameraToWorld={pose}");
+        }
+
+        async Task RetryLoopAsync()
+        {
+            m_Retrying = true;
+            while (m_Retrying)
+            {
+                var outcome = await m_Resilient.CaptureFrameAsync(OnFrame);
+                Print("retry: " + outcome);
+                if (outcome.Status == CaptureStatus.Captured)
+                {
+                    break;
+                }
+                if (outcome.Status == CaptureStatus.SubsystemPoisoned)
+                {
+                    Print("retry: stopping, PhotoCapture is poisoned and repair is off or unsupported; restart required");
+                    break;
+                }
+                await Task.Delay(TimeSpan.FromSeconds(m_RetrySeconds));
+            }
+            m_Retrying = false;
+        }
+
+        /// <summary>
+        /// Camera-free check of the decoded state machine: poison s_PhotoModeState to Starting
+        /// with no active instance (what a failed start leaves after Dispose), then call
+        /// Start and Stop on a fresh instance, repair, and call Start again.
+        /// </summary>
+        async Task SelfTestAsync()
+        {
+            Print("selftest: initial " + PhotoCaptureNativeState.Read());
+            var created = new TaskCompletionSource<PhotoCapture>();
+            PhotoCapture.CreateAsync(false, c => created.TrySetResult(c));
+            var capture = await WithTimeout(created.Task, "CreateAsync");
+            Print("selftest: CreateAsync -> " + (capture == null ? "null" : "instance"));
+            if (capture == null)
+            {
+                return;
+            }
+            var parameters = new CameraParameters(WebCamMode.PhotoMode)
+            {
+                hologramOpacity = 0f, cameraResolutionWidth = 1280, cameraResolutionHeight = 720, pixelFormat = CapturePixelFormat.BGRA32,
+            };
+            PhotoCaptureNativeState.WriteStateForSelfTest(PhotoCaptureNativeState.Starting);
+            Print("selftest: poisoned " + PhotoCaptureNativeState.Read());
+            var start = new TaskCompletionSource<PhotoCapture.PhotoCaptureResult>();
+            capture.StartPhotoModeAsync(parameters, r => start.TrySetResult(r));
+            Print($"selftest: start while poisoned {Hr.Describe((await WithTimeout(start.Task, "start")).hResult)} {PhotoCaptureNativeState.Read()}");
+            var stop = new TaskCompletionSource<PhotoCapture.PhotoCaptureResult>();
+            capture.StopPhotoModeAsync(r => stop.TrySetResult(r));
+            Print($"selftest: stop while poisoned {Hr.Describe((await WithTimeout(stop.Task, "stop")).hResult)} {PhotoCaptureNativeState.Read()}");
+            capture.Dispose();
+            Print("selftest: disposed " + PhotoCaptureNativeState.Read());
+            Print("selftest: repair -> " + PhotoCaptureNativeState.TryRepair(out _) + " " + PhotoCaptureNativeState.Read());
+            created = new TaskCompletionSource<PhotoCapture>();
+            PhotoCapture.CreateAsync(false, c => created.TrySetResult(c));
+            capture = await WithTimeout(created.Task, "CreateAsync");
+            start = new TaskCompletionSource<PhotoCapture.PhotoCaptureResult>();
+            capture.StartPhotoModeAsync(parameters, r => start.TrySetResult(r));
+            Print($"selftest: start after repair {Hr.Describe((await WithTimeout(start.Task, "start")).hResult)} {PhotoCaptureNativeState.Read()}");
+            capture.Dispose();
+            Print("selftest: disposed after real start attempt " + PhotoCaptureNativeState.Read());
+        }
+
+        static async Task<T> WithTimeout<T>(Task<T> task, string operation)
+        {
+            if (await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(10))) != task)
+            {
+                throw new TimeoutException(operation + " callback did not arrive within 10 s");
+            }
+            return task.Result;
+        }
+
+        void OnGUI()
+        {
+            GUILayout.BeginArea(new Rect(10, 10, Screen.width - 20, Screen.height - 20));
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Naive (reported pattern)")) Run(NaiveAsync());
+            if (GUILayout.Button("Resilient capture")) Run(ResilientAsync());
+            if (GUILayout.Button(m_Retrying ? "Stop retry loop" : "Resilient + auto-retry"))
+            {
+                if (m_Retrying) m_Retrying = false;
+                else Run(RetryLoopAsync());
+            }
+            if (GUILayout.Button("Read native state"))
+            {
+                Print(PhotoCaptureNativeState.Read() + " | camera in use by: [" + string.Join(", ", CameraUsage.OtherAppsUsingCamera()) + "]");
+            }
+            if (GUILayout.Button("Repair now"))
+            {
+                Print(PhotoCaptureNativeState.TryRepair(out var before) ? $"repaired {before}" : "not poisoned, nothing to repair: " + before);
+            }
+            m_Resilient.RepairNativeState = GUILayout.Toggle(m_Resilient.RepairNativeState, "auto repair");
+            m_Resilient.SkipWhenCameraInUse = GUILayout.Toggle(m_Resilient.SkipWhenCameraInUse, "skip when in use");
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            m_Scroll = GUILayout.BeginScrollView(m_Scroll, GUILayout.Width(Screen.width * 0.62f));
+            GUILayout.Label(string.Join("\n", m_Lines));
+            GUILayout.EndScrollView();
+            if (m_LastPhoto != null)
+            {
+                GUILayout.Box(m_LastPhoto, GUILayout.Width(Screen.width * 0.33f), GUILayout.Height(Screen.width * 0.33f * m_LastPhoto.height / m_LastPhoto.width));
+            }
+            GUILayout.EndHorizontal();
+            GUILayout.EndArea();
+        }
+    }
+}
