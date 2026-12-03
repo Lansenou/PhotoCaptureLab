@@ -58,7 +58,9 @@ arrives, so every callback needs a timeout.
   `StageChanged` reports each step (`Creating`, `StartingPhotoMode`,
   `Settling`, `TakingPhoto`, ... `Done`) on the calling thread, so a call from
   Unity's main thread can set UI text directly. `SettleTime` (default 0) waits
-  between a successful start and the photo. `CallbackTimeout` bounds each
+  between a successful start and the photo. `Settle`, when set, replaces it
+  with your own check; returning false stops photo mode and reports
+  `NotSteady`. `CallbackTimeout` bounds each
   native callback; pass a `CancellationToken` to bound the whole capture.
 - `PhotoCaptureNativeState.cs`: reads the two globals, and writes state 3 only
   when no instance owns photo mode and the state is not idle.
@@ -70,6 +72,12 @@ arrives, so every callback needs a timeout.
   match in writable data, or it reports Unsupported and never writes. The scan
   runs once per process and takes about 0.1 to 0.35 s; call
   `PhotoCaptureNativeState.Read()` at startup to pay it early.
+- `HeadSteadiness.cs`: `WaitUntilSteadyAsync(head, steadyFor, maxDegrees,
+  maxMeters, giveUpAfter)` for `Settle`. It checks the pose once per frame,
+  restarts the countdown when the head moves past either limit, and returns
+  false at `giveUpAfter`. With a simulated head turning at 30 deg/s, 3 s steady:
+  no turn took the photo after 3.00 s, a 2 s turn after 4.94 s, and a
+  continuous turn returned `NotSteady` at 10 s.
 - `CameraUsage.cs`: asks Windows' camera consent store which apps are
   streaming, so the wrapper can skip PhotoCapture while the camera is busy.
   Desktop only; returns empty on UWP.

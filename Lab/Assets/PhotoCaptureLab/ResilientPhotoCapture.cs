@@ -15,6 +15,8 @@ namespace PhotoCaptureLab
         Timeout,
         Canceled,
         SubsystemPoisoned,
+        /// <summary>The Settle check returned false; photo mode was stopped without a photo.</summary>
+        NotSteady,
     }
 
     /// <summary>Progress of one capture, reported through ResilientPhotoCapture.StageChanged.</summary>
@@ -79,6 +81,14 @@ namespace PhotoCaptureLab
         /// and photo mode is still stopped.
         /// </summary>
         public TimeSpan SettleTime = TimeSpan.Zero;
+
+        /// <summary>
+        /// Replaces SettleTime when set: awaited between a successful start and TakePhotoAsync, on the
+        /// calling thread, during CaptureStage.Settling. Return true to take the photo, false to stop
+        /// photo mode and return NotSteady. For example
+        /// ct => HeadSteadiness.WaitUntilSteadyAsync(Camera.main.transform, ..., ct).
+        /// </summary>
+        public Func<CancellationToken, Task<bool>> Settle;
         public Action<string> Log = Debug.Log;
 
         /// <summary>
@@ -221,7 +231,17 @@ namespace PhotoCaptureLab
                 }
                 started = true;
 
-                if (SettleTime > TimeSpan.Zero)
+                if (Settle != null)
+                {
+                    Report(CaptureStage.Settling);
+                    if (!await Settle(cancellationToken))
+                    {
+                        outcome.Status = CaptureStatus.NotSteady;
+                        return outcome;
+                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+                else if (SettleTime > TimeSpan.Zero)
                 {
                     Report(CaptureStage.Settling);
                     await Task.Delay(SettleTime, cancellationToken);

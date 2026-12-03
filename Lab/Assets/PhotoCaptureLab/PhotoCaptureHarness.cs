@@ -16,6 +16,8 @@ namespace PhotoCaptureLab
     ///   -pclSkipInUse 0|1                    resilient skip while Windows reports another app on the camera (default 1)
     ///   -pclRetrySeconds N                   retry interval (default 5)
     ///   -pclSettleSeconds N                  resilient wait between start and take (default 0)
+    ///   -pclSteadySeconds N                  resilient Settle on a simulated head held still for N s (2 deg, 3 cm, give up at 10 s)
+    ///   -pclWobbleSeconds N                  turn that head at 30 deg/s for the first N s of settling
     ///   -pclQuitAfter N                      quit after N seconds
     /// "naive" is the reported pattern: create, start, take photo, then stop and dispose in a
     /// finally, recreating a new PhotoCapture on every attempt.
@@ -28,6 +30,8 @@ namespace PhotoCaptureLab
         bool m_Busy, m_Retrying;
         float m_RetrySeconds = 5f;
         Vector2 m_Scroll;
+        Transform m_Head;
+        float m_WobbleUntil = -1f;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         static void Spawn()
@@ -47,6 +51,10 @@ namespace PhotoCaptureLab
             {
                 m_Resilient.SettleTime = TimeSpan.FromSeconds(settle);
             }
+            if (float.TryParse(Arg("-pclSteadySeconds"), out var steady))
+            {
+                UseSimulatedHead(steady, float.TryParse(Arg("-pclWobbleSeconds"), out var wobble) ? wobble : 0f);
+            }
             Print($"Unity {Application.unityVersion} {(Application.isEditor ? "Editor" : "Player")} {PhotoCaptureNativeState.Read()}");
             Print("camera in use by: [" + string.Join(", ", CameraUsage.OtherAppsUsingCamera()) + "]");
             m_Resilient.RepairNativeState = Arg("-pclRepair") != "0";
@@ -65,6 +73,40 @@ namespace PhotoCaptureLab
                 case "resilient": Run(ResilientAsync()); break;
                 case "retry": Run(RetryLoopAsync()); break;
                 case "selftest": Run(SelfTestAsync()); break;
+            }
+        }
+
+        /// <summary>
+        /// Settles on a stand-in head that turns at 30 deg/s for wobbleSeconds after Settling begins,
+        /// then holds still: expect the photo about wobbleSeconds + steadySeconds later.
+        /// </summary>
+        void UseSimulatedHead(float steadySeconds, float wobbleSeconds)
+        {
+            m_Head = new GameObject("SimulatedHead").transform;
+            m_Head.SetParent(transform, false);
+            m_Resilient.StageChanged += stage =>
+            {
+                if (stage == CaptureStage.Settling)
+                {
+                    m_WobbleUntil = Time.realtimeSinceStartup + wobbleSeconds;
+                }
+            };
+            m_Resilient.Settle = async ct =>
+            {
+                var begin = Time.realtimeSinceStartup;
+                var beginFrame = Time.frameCount;
+                var steady = await HeadSteadiness.WaitUntilSteadyAsync(m_Head, TimeSpan.FromSeconds(steadySeconds), 2f, 0.03f,
+                    TimeSpan.FromSeconds(10), ct);
+                Print($"steady={steady} after {Time.realtimeSinceStartup - begin:F2} s, {Time.frameCount - beginFrame} frames");
+                return steady;
+            };
+        }
+
+        void Update()
+        {
+            if (m_Head != null && Time.realtimeSinceStartup < m_WobbleUntil)
+            {
+                m_Head.Rotate(0f, 30f * Time.unscaledDeltaTime, 0f);
             }
         }
 
