@@ -39,6 +39,7 @@ namespace PhotoCaptureLab
         void Awake()
         {
             m_Resilient.Log = Print;
+            m_Resilient.StageChanged += stage => Print("stage " + stage);
             Print($"Unity {Application.unityVersion} {(Application.isEditor ? "Editor" : "Player")} {PhotoCaptureNativeState.Read()}");
             Print("camera in use by: [" + string.Join(", ", CameraUsage.OtherAppsUsingCamera()) + "]");
             m_Resilient.RepairNativeState = Arg("-pclRepair") != "0";
@@ -203,6 +204,9 @@ namespace PhotoCaptureLab
         async Task SelfTestAsync()
         {
             Print("selftest: initial " + PhotoCaptureNativeState.Read());
+            PhotoCaptureNativeState.WriteStateForSelfTest(PhotoCaptureNativeState.Starting);
+            Print("selftest: poisoned without an instance " + PhotoCaptureNativeState.Read());
+            Print("selftest: repair -> " + PhotoCaptureNativeState.TryRepair(out _) + " " + PhotoCaptureNativeState.Read());
             var created = new TaskCompletionSource<PhotoCapture>();
             PhotoCapture.CreateAsync(false, c => created.TrySetResult(c));
             var capture = await WithTimeout(created.Task, "CreateAsync");

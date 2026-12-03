@@ -55,30 +55,40 @@ arrives, so every callback needs a timeout.
   actually used. It captures one photo at a time,
   times out every callback, stops only after a successful start, decodes
   HRESULTs, and checks for and repairs the stuck state after `Dispose`.
+  `StageChanged` reports each step (`Creating`, `StartingPhotoMode`,
+  `TakingPhoto`, ... `Done`) on the calling thread. `CallbackTimeout` bounds
+  each native callback; pass a `CancellationToken` to bound the whole capture.
 - `PhotoCaptureNativeState.cs`: reads the two globals, and writes state 3 only
-  when no instance owns photo mode and the state is not idle. Rows are pinned
-  to exact module builds (PE TimeDateStamp and SizeOfImage) plus a signature
-  check of the StartPhotoMode guard (x64 `cmp [rip+d],3`; ARM64 `adrp/ldr/cmp
-  #3`). Any other build reports Unsupported and is never written. Regenerate
-  rows for a new Unity version with `_tools/table.py`.
+  when no instance owns photo mode and the state is not idle.
+- `PhotoCaptureGuardScan.cs`: finds the two globals in the loaded Unity module,
+  with no symbols and no per-version table. It locates the
+  "Photo Mode has already been started." string, the code that loads it, and the
+  StartPhotoMode guard just before it (x64 `cmp dword [rip+d],3`; ARM64
+  `adrp/ldr/cmp #3`), plus the owner compare and store. It needs exactly one
+  match in writable data, or it reports Unsupported and never writes. The scan
+  runs once per process and takes about 0.1 to 0.35 s; call
+  `PhotoCaptureNativeState.Read()` at startup to pay it early.
 - `CameraUsage.cs`: asks Windows' camera consent store which apps are
   streaming, so the wrapper can skip PhotoCapture while the camera is busy.
   Desktop only; returns empty on UWP.
 - `PhotoCaptureHarness.cs`: buttons or `-pclScenario naive|resilient|retry|selftest`.
 - `Editor/LabBuild.cs`: batch Win64 player build into `Build/`.
 - `Editor/UwpCompileCheck.cs`: batch UWP script compile on 2022.3.
+- `Editor/GuardScanCheck.cs`: batch check of the scan against Unity module files.
 
-## Supported builds for the repair
+## Where the scan was checked
 
-2022.3.32f1 UWP il2cpp ARM64 and x64 (Master, Release); 2022.3.62f3 Editor and
-Win64 Mono players; 6000.3.28f1 Editor and Win64 Mono and IL2CPP players. UWP
-Debug configurations are not supported.
+The scan is not tied to these versions. `GuardScanCheck` found the PDB addresses
+in all 18 optimized modules installed here: the 2022.3.32f1, 2022.3.62f3,
+6000.3.28f1 and 6000.5.0b6 Editors and Win64 players, and the 2022.3.32f1 UWP
+il2cpp ARM64 and x64 Master and Release players. The unoptimized UWP Debug players
+use a different code shape, and the scan correctly reports them as Unsupported.
 
 ## Status
 
-- Verified: compile on 6000.3.28f1 and UWP 2022.3.32f1; the probe identifies the
-  Win64 development player and reads state 3 at startup; the ARM64 guard decoder
-  matches both HoloLens player configurations and rejects a mismatched row.
+- Verified: compile on 6000.3.28f1 and UWP 2022.3.32f1; the in-process scan finds
+  the globals in a Win64 player, and a forced poison (state 0, no owner) is
+  repaired back to 3.
 - Not yet verified: a live run with a camera held by another app, the real
   contention HRESULT, the repair restoring capture, and anything on a HoloLens 2.
 

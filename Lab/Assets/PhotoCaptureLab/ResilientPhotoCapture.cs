@@ -13,7 +13,23 @@ namespace PhotoCaptureLab
         NoCamera,
         CameraUnavailable,
         Timeout,
+        Canceled,
         SubsystemPoisoned,
+    }
+
+    /// <summary>Progress of one capture, reported through ResilientPhotoCapture.StageChanged.</summary>
+    public enum CaptureStage
+    {
+        WaitingForPreviousCapture,
+        CheckingNativeState,
+        CheckingCameraUsage,
+        Creating,
+        StartingPhotoMode,
+        TakingPhoto,
+        StoppingPhotoMode,
+        Disposing,
+        RepairingNativeState,
+        Done,
     }
 
     public sealed class CaptureOutcome
@@ -42,6 +58,11 @@ namespace PhotoCaptureLab
     /// - after Dispose, a poisoned global state is reported, and repaired when
     ///   RepairNativeState is true and PhotoCaptureNativeState supports this Unity build.
     /// Call again later to retry; a repaired process behaves like a fresh one.
+    ///
+    /// Timeouts: CallbackTimeout bounds each native callback. For a limit on the whole capture,
+    /// pass a CancellationToken, for example new CancellationTokenSource(TimeSpan.FromSeconds(15)).Token.
+    /// Cancellation returns Canceled at the next callback; photo mode is still stopped and the
+    /// instance disposed, each under CallbackTimeout.
     /// </summary>
     public sealed class ResilientPhotoCapture
     {
@@ -53,6 +74,12 @@ namespace PhotoCaptureLab
         public Action<string> Log = Debug.Log;
 
         /// <summary>
+        /// Raised as each capture moves through its stages, ending with Done. Raised on the thread
+        /// that called CaptureFrameAsync, Unity's main thread when you call it from a MonoBehaviour.
+        /// </summary>
+        public event Action<CaptureStage> StageChanged;
+
+        /// <summary>
         /// Takes one photo and passes its PhotoCaptureFrame to onFrame while photo mode is still
         /// running. The frame is disposed when onFrame returns, so copy what you need inside it
         /// (UploadImageDataToTexture, CopyRawImageDataIntoBuffer, TryGetCameraToWorldMatrix,
@@ -60,8 +87,8 @@ namespace PhotoCaptureLab
         /// recorded in Detail and does not skip stop or dispose.
         /// Uses the highest supported resolution, BGRA32, and no holograms.
         /// </summary>
-        public Task<CaptureOutcome> CaptureFrameAsync(Action<PhotoCaptureFrame> onFrame) =>
-            CaptureFrameAsync(new CameraParameters { hologramOpacity = 0f, pixelFormat = CapturePixelFormat.BGRA32 }, onFrame);
+        public Task<CaptureOutcome> CaptureFrameAsync(Action<PhotoCaptureFrame> onFrame, CancellationToken cancellationToken = default) =>
+            CaptureFrameAsync(new CameraParameters { hologramOpacity = 0f, pixelFormat = CapturePixelFormat.BGRA32 }, onFrame, false, cancellationToken);
 
         /// <summary>
         /// CaptureFrameAsync with your CameraParameters, passed unchanged to StartPhotoModeAsync,
@@ -71,44 +98,66 @@ namespace PhotoCaptureLab
         /// and throws when no camera is present. showHolograms goes to PhotoCapture.CreateAsync; on
         /// HoloLens also set hologramOpacity above 0 to see holograms in the photo.
         /// </summary>
-        public async Task<CaptureOutcome> CaptureFrameAsync(CameraParameters parameters, Action<PhotoCaptureFrame> onFrame, bool showHolograms = false)
+        public async Task<CaptureOutcome> CaptureFrameAsync(CameraParameters parameters, Action<PhotoCaptureFrame> onFrame,
+            bool showHolograms = false, CancellationToken cancellationToken = default)
         {
             if (onFrame == null)
             {
                 throw new ArgumentNullException(nameof(onFrame));
             }
-            await s_Gate.WaitAsync();
+            if (s_Gate.CurrentCount == 0)
+            {
+                Report(CaptureStage.WaitingForPreviousCapture);
+            }
             try
             {
-                return await CaptureLockedAsync(parameters, showHolograms, onFrame);
+                await s_Gate.WaitAsync(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                Report(CaptureStage.Done);
+                return new CaptureOutcome { Status = CaptureStatus.Canceled, Parameters = parameters, Detail = "canceled while waiting for the previous capture" };
+            }
+            try
+            {
+                return await CaptureLockedAsync(parameters, showHolograms, onFrame, cancellationToken);
             }
             finally
             {
                 s_Gate.Release();
+                Report(CaptureStage.Done);
             }
         }
 
         /// <summary>CaptureFrameAsync that uploads the frame into target, or a new BGRA32 texture.</summary>
-        public async Task<(CaptureOutcome, Texture2D)> CaptureToTextureAsync(Texture2D target = null)
+        public async Task<(CaptureOutcome, Texture2D)> CaptureToTextureAsync(Texture2D target = null, CancellationToken cancellationToken = default)
         {
             Texture2D texture = null;
             var outcome = await CaptureFrameAsync(frame =>
             {
                 texture = target != null ? target : new Texture2D(2, 2, TextureFormat.BGRA32, false);
                 frame.UploadImageDataToTexture(texture);
-            });
+            }, cancellationToken);
             return (outcome, outcome.Status == CaptureStatus.Captured ? texture : null);
         }
 
-        async Task<CaptureOutcome> CaptureLockedAsync(CameraParameters parameters, bool showHolograms, Action<PhotoCaptureFrame> onFrame)
+        async Task<CaptureOutcome> CaptureLockedAsync(CameraParameters parameters, bool showHolograms, Action<PhotoCaptureFrame> onFrame,
+            CancellationToken cancellationToken)
         {
             var outcome = new CaptureOutcome { Parameters = parameters };
+            Report(CaptureStage.CheckingNativeState);
             if (!EnsureNotPoisoned(outcome, "before create"))
             {
                 return outcome;
             }
+            if (cancellationToken.IsCancellationRequested)
+            {
+                outcome.Status = CaptureStatus.Canceled;
+                return outcome;
+            }
             if (SkipWhenCameraInUse)
             {
+                Report(CaptureStage.CheckingCameraUsage);
                 var users = CameraUsage.OtherAppsUsingCamera();
                 if (users.Count > 0)
                 {
@@ -134,12 +183,12 @@ namespace PhotoCaptureLab
             PhotoCapture capture;
             try
             {
-                capture = await Callback<PhotoCapture>(done => PhotoCapture.CreateAsync(showHolograms, c => done(c)), "CreateAsync");
+                Report(CaptureStage.Creating);
+                capture = await Callback<PhotoCapture>(done => PhotoCapture.CreateAsync(showHolograms, c => done(c)), "CreateAsync", cancellationToken);
             }
-            catch (TimeoutException e)
+            catch (Exception e) when (e is TimeoutException || e is OperationCanceledException)
             {
-                outcome.Status = CaptureStatus.Timeout;
-                outcome.Detail = e.Message;
+                Fail(outcome, e);
                 return outcome;
             }
             if (capture == null)
@@ -152,8 +201,9 @@ namespace PhotoCaptureLab
             var started = false;
             try
             {
+                Report(CaptureStage.StartingPhotoMode);
                 var start = await Callback<PhotoCapture.PhotoCaptureResult>(
-                    done => capture.StartPhotoModeAsync(parameters, r => done(r)), "StartPhotoModeAsync");
+                    done => capture.StartPhotoModeAsync(parameters, r => done(r)), "StartPhotoModeAsync", cancellationToken);
                 outcome.StartHResult = start.hResult;
                 Log($"[PhotoCapture] start {Hr.Describe(start.hResult)} {PhotoCaptureNativeState.Read()}");
                 if (!start.success)
@@ -163,6 +213,7 @@ namespace PhotoCaptureLab
                 }
                 started = true;
 
+                Report(CaptureStage.TakingPhoto);
                 var photo = await Callback<PhotoCapture.PhotoCaptureResult>(
                     done => capture.TakePhotoAsync((r, frame) =>
                     {
@@ -182,14 +233,13 @@ namespace PhotoCaptureLab
                             frame?.Dispose();
                             done(r);
                         }
-                    }), "TakePhotoAsync");
+                    }), "TakePhotoAsync", cancellationToken);
                 outcome.CaptureHResult = photo.hResult;
                 outcome.Status = photo.success ? CaptureStatus.Captured : CaptureStatus.CameraUnavailable;
             }
-            catch (TimeoutException e)
+            catch (Exception e) when (e is TimeoutException || e is OperationCanceledException)
             {
-                outcome.Status = CaptureStatus.Timeout;
-                outcome.Detail = e.Message;
+                Fail(outcome, e);
             }
             finally
             {
@@ -197,8 +247,9 @@ namespace PhotoCaptureLab
                 {
                     try
                     {
+                        Report(CaptureStage.StoppingPhotoMode);
                         var stop = await Callback<PhotoCapture.PhotoCaptureResult>(
-                            done => capture.StopPhotoModeAsync(r => done(r)), "StopPhotoModeAsync");
+                            done => capture.StopPhotoModeAsync(r => done(r)), "StopPhotoModeAsync", CancellationToken.None);
                         outcome.StopHResult = stop.hResult;
                     }
                     catch (TimeoutException e)
@@ -206,6 +257,7 @@ namespace PhotoCaptureLab
                         outcome.Detail = (outcome.Detail + " " + e.Message).Trim();
                     }
                 }
+                Report(CaptureStage.Disposing);
                 capture.Dispose();
                 if (!EnsureNotPoisoned(outcome, "after dispose") && outcome.Status == CaptureStatus.Captured)
                 {
@@ -222,6 +274,10 @@ namespace PhotoCaptureLab
             {
                 return true;
             }
+            if (RepairNativeState)
+            {
+                Report(CaptureStage.RepairingNativeState);
+            }
             if (RepairNativeState && PhotoCaptureNativeState.TryRepair(out var before))
             {
                 outcome.RepairedNativeState = true;
@@ -233,15 +289,41 @@ namespace PhotoCaptureLab
             return false;
         }
 
-        async Task<T> Callback<T>(Action<Action<T>> begin, string operation)
+        void Report(CaptureStage stage)
+        {
+            try
+            {
+                StageChanged?.Invoke(stage);
+            }
+            catch (Exception e)
+            {
+                Log($"[PhotoCapture] StageChanged handler threw {e}");
+            }
+        }
+
+        static void Fail(CaptureOutcome outcome, Exception e)
+        {
+            outcome.Status = e is OperationCanceledException ? CaptureStatus.Canceled : CaptureStatus.Timeout;
+            outcome.Detail = e.Message;
+        }
+
+        async Task<T> Callback<T>(Action<Action<T>> begin, string operation, CancellationToken cancellationToken)
         {
             var tcs = new TaskCompletionSource<T>();
             begin(result => tcs.TrySetResult(result));
-            if (await Task.WhenAny(tcs.Task, Task.Delay(CallbackTimeout)) != tcs.Task)
+            using (var delay = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
-                throw new TimeoutException($"{operation} callback did not arrive within {CallbackTimeout.TotalSeconds:0} s");
+                if (await Task.WhenAny(tcs.Task, Task.Delay(CallbackTimeout, delay.Token)) == tcs.Task)
+                {
+                    delay.Cancel();
+                    return tcs.Task.Result;
+                }
             }
-            return tcs.Task.Result;
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException($"{operation} canceled before its callback arrived", cancellationToken);
+            }
+            throw new TimeoutException($"{operation} callback did not arrive within {CallbackTimeout.TotalSeconds:0} s");
         }
     }
 
