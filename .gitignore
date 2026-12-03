@@ -14,3 +14,4 @@ _uwpcheck/
 _tools/*
 !_tools/*.py
 __pycache__/
+_release/
