@@ -22,7 +22,10 @@ namespace PhotoCaptureLab
     ///   -pclMrcBefore N                      simulate system MRC recording at startup, stopping after N s
     ///   -pclMrcWait N                        resilient MixedRealityCaptureWait (default 0)
     ///   -pclMrcDuring Stage                  simulate system MRC starting when the capture reaches Stage
+    ///   -pclStartDelay N                     resilient: wait N s before the first capture
+    ///   -pclRepeat N                         resilient: capture N times, 3 s apart (default 1)
     ///   -pclQuitAfter N                      quit after N seconds
+    /// On UWP, which passes no command line, put the arguments in pcl-args.txt in persistentDataPath.
     /// "naive" is the reported pattern: create, start, take photo, then stop and dispose in a
     /// finally, recreating a new PhotoCapture on every attempt.
     /// </summary>
@@ -90,10 +93,12 @@ namespace PhotoCaptureLab
             {
                 Invoke(nameof(Quit), quit);
             }
+            MixedRealityCaptureMonitor.Changed += state => Print($"AppCapture changed: {state}");
+            Run(LogMixedRealityCaptureAsync());
             switch (Arg("-pclScenario"))
             {
                 case "naive": Run(NaiveAsync()); break;
-                case "resilient": Run(ResilientAsync()); break;
+                case "resilient": Run(ResilientRepeatAsync()); break;
                 case "retry": Run(RetryLoopAsync()); break;
                 case "selftest": Run(SelfTestAsync()); break;
             }
@@ -147,11 +152,20 @@ namespace PhotoCaptureLab
             Application.Quit();
         }
 
+        static string[] s_Args;
+
+        /// <summary>Command-line value, or from pcl-args.txt in persistentDataPath (UWP gets no command line).</summary>
         static string Arg(string name)
         {
-            var args = Environment.GetCommandLineArgs();
-            var i = Array.IndexOf(args, name);
-            return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+            if (s_Args == null)
+            {
+                var file = System.IO.Path.Combine(Application.persistentDataPath, "pcl-args.txt");
+                s_Args = System.IO.File.Exists(file)
+                    ? System.IO.File.ReadAllText(file).Split((char[])null, StringSplitOptions.RemoveEmptyEntries)
+                    : Environment.GetCommandLineArgs();
+            }
+            var i = Array.IndexOf(s_Args, name);
+            return i >= 0 && i + 1 < s_Args.Length ? s_Args[i + 1] : null;
         }
 
         void Print(string line)
@@ -238,6 +252,26 @@ namespace PhotoCaptureLab
                 Print($"naive: stop {Hr.Describe(stop.hResult)} {PhotoCaptureNativeState.Read()}");
                 capture.Dispose();
                 Print("naive: disposed " + PhotoCaptureNativeState.Read());
+            }
+        }
+
+        async Task LogMixedRealityCaptureAsync() => Print($"AppCapture at startup: {await MixedRealityCaptureMonitor.GetStateAsync()}");
+
+        /// <summary>ResilientAsync after -pclStartDelay seconds, -pclRepeat times (default 1), 3 s apart.</summary>
+        async Task ResilientRepeatAsync()
+        {
+            if (float.TryParse(Arg("-pclStartDelay"), out var delay))
+            {
+                await Task.Delay(TimeSpan.FromSeconds(delay));
+            }
+            var repeat = int.TryParse(Arg("-pclRepeat"), out var n) ? n : 1;
+            for (var i = 0; i < repeat; i++)
+            {
+                if (i > 0)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3));
+                }
+                await ResilientAsync();
             }
         }
 

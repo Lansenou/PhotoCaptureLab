@@ -96,6 +96,8 @@ arrives, so every callback needs a timeout.
 - `PhotoCaptureHarness.cs`: buttons or `-pclScenario naive|resilient|retry|selftest`.
 - `Editor/LabBuild.cs`: batch Win64 player build into `Build/`.
 - `Editor/UwpCompileCheck.cs`: batch UWP script compile on 2022.3.
+- `Editor/UwpBuild.cs`: batch x64 UWP solution build on 2022.3, to run the
+  harness as a desktop UWP app (arguments from `LocalState/pcl-args.txt`).
 - `Editor/GuardScanCheck.cs`: batch check of the scan against Unity module files.
 
 ## Where the scan was checked
@@ -127,7 +129,18 @@ use a different code shape, and the scan correctly reports them as Unsupported.
   - With `SkipWhenCameraInUse` on (the default), the wrapper reports
     CameraUnavailable from the consent store instead of waiting 20 s for the
     hung callbacks.
-- Not yet verified: anything on a HoloLens 2.
+- Verified live, 2022.3.32f1 UWP x64 il2cpp development player on the desktop
+  (`Editor/UwpBuild.cs`), C920: the scan finds the globals in UnityPlayer.dll
+  (state 1 during the photo, 3 after), the photo is captured, and AppCapture
+  attaches and reports Idle. UWP il2cpp loads P/Invoke DLLs only from the
+  package, so the module base comes from `il2cpp_resolve_icall` and the PE header
+  instead of `GetModuleHandleW`; v0.3.0 and earlier threw DllNotFoundException
+  there. With the app's camera consent set to Deny, `PhotoCapture.SupportedResolutions`
+  never returned.
+- Not yet verified: anything on a HoloLens 2, and a real AppCapture change
+  (Game Bar did not start recording from a synthetic Win+Alt+R). The MRC
+  cancel paths were checked with the `-pclMrcBefore` and `-pclMrcDuring`
+  simulation on Win64.
 
 ## HRESULTs
 

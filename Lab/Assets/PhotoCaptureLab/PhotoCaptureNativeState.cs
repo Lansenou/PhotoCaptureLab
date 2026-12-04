@@ -109,14 +109,21 @@ namespace PhotoCaptureLab
                 return false;
             }
             var reasons = new List<string>();
-            foreach (var name in ModuleNames)
+            try
             {
-                var module = GetModuleHandleW(name);
-                if (module == IntPtr.Zero)
-                {
-                    continue;
-                }
-                var label = name ?? "main exe";
+                return ResolveFrom(CandidateModules(reasons), reasons);
+            }
+            catch (Exception e) when (e is DllNotFoundException || e is EntryPointNotFoundException)
+            {
+                s_Module = $"module lookup unavailable: {e.Message}";
+                return false;
+            }
+        }
+
+        static bool ResolveFrom(IEnumerable<(string, IntPtr)> modules, List<string> reasons)
+        {
+            foreach (var (label, module) in modules)
+            {
                 var watch = Stopwatch.StartNew();
                 if (!PhotoCaptureGuardScan.TryFind(ModuleImage.FromLoadedModule(module), out var stateRva, out var activeRva, out var reason))
                 {
@@ -139,8 +146,85 @@ namespace PhotoCaptureLab
             return false;
         }
 
-        // The API-set name resolves on desktop Windows and on HoloLens, where kernel32.dll is not guaranteed.
+#if UNITY_WSA && !UNITY_EDITOR
+        // UWP IL2CPP loads P/Invoke libraries with LoadPackagedLibrary, so system DLLs such as
+        // kernel32 (GetModuleHandleW) fail with DllNotFoundException. GameAssembly.dll ships in the
+        // package: il2cpp_resolve_icall returns the native PhotoCapture icall, which lives in the
+        // module that holds the globals, and that module's base is found from its PE header.
+        static readonly string[] PhotoCaptureIcalls =
+        {
+            "UnityEngine.Windows.WebCam.PhotoCapture::GetSupportedResolutions_Internal()",
+            "UnityEngine.Windows.WebCam.PhotoCapture::Dispose_Internal()",
+            "UnityEngine.Windows.WebCam.PhotoCapture::DisposeThreaded_Internal()",
+        };
+
+        static IEnumerable<(string, IntPtr)> CandidateModules(List<string> reasons)
+        {
+            foreach (var icall in PhotoCaptureIcalls)
+            {
+                var function = il2cpp_resolve_icall(icall);
+                if (function == IntPtr.Zero)
+                {
+                    continue;
+                }
+                var module = ImageBaseContaining(function);
+                if (module == IntPtr.Zero)
+                {
+                    reasons.Add($"no PE header below {icall}");
+                    continue;
+                }
+                yield return ($"module of {icall.Substring(icall.IndexOf("::") + 2)}", module);
+                yield break;
+            }
+            reasons.Add("il2cpp_resolve_icall found no PhotoCapture icall");
+        }
+
+        /// <summary>
+        /// Base of the loaded image containing address: the nearest 64 KB boundary below it with an
+        /// MZ and PE header whose SizeOfImage covers it. Every address read lies between that base
+        /// and address, inside the mapped image.
+        /// </summary>
+        static IntPtr ImageBaseContaining(IntPtr address)
+        {
+            var target = address.ToInt64();
+            for (var candidate = target & ~0xFFFFL; candidate > 0 && target - candidate < 0x10000000L; candidate -= 0x10000)
+            {
+                var b = new IntPtr(candidate);
+                if (Marshal.ReadInt16(b) != 0x5A4D)
+                {
+                    continue;
+                }
+                var peOffset = Marshal.ReadInt32(b, 0x3C);
+                if (peOffset <= 0 || peOffset > 0x1000 || Marshal.ReadInt32(b, peOffset) != 0x4550)
+                {
+                    continue;
+                }
+                var sizeOfImage = (uint)Marshal.ReadInt32(b, peOffset + 0x18 + 0x38);
+                if (target - candidate < sizeOfImage)
+                {
+                    return b;
+                }
+            }
+            return IntPtr.Zero;
+        }
+
+        [DllImport("GameAssembly.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+        static extern IntPtr il2cpp_resolve_icall(string name);
+#else
+        static IEnumerable<(string, IntPtr)> CandidateModules(List<string> reasons)
+        {
+            foreach (var name in ModuleNames)
+            {
+                var module = GetModuleHandleW(name);
+                if (module != IntPtr.Zero)
+                {
+                    yield return (name ?? "main exe", module);
+                }
+            }
+        }
+
         [DllImport("api-ms-win-core-libraryloader-l1-2-0.dll", CharSet = CharSet.Unicode)]
         static extern IntPtr GetModuleHandleW(string moduleName);
+#endif
     }
 }
