@@ -18,6 +18,10 @@ namespace PhotoCaptureLab
     ///   -pclSettleSeconds N                  resilient wait between start and take (default 0)
     ///   -pclSteadySeconds N                  resilient Settle on a simulated head held still for N s (2 deg, 3 cm, give up at 10 s)
     ///   -pclWobbleSeconds N                  turn that head at 30 deg/s for the first N s of settling
+    ///   -pclHolograms 0|1                    resilient showHolograms (default 0)
+    ///   -pclMrcBefore N                      simulate system MRC recording at startup, stopping after N s
+    ///   -pclMrcWait N                        resilient MixedRealityCaptureWait (default 0)
+    ///   -pclMrcDuring Stage                  simulate system MRC starting when the capture reaches Stage
     ///   -pclQuitAfter N                      quit after N seconds
     /// "naive" is the reported pattern: create, start, take photo, then stop and dispose in a
     /// finally, recreating a new PhotoCapture on every attempt.
@@ -50,6 +54,25 @@ namespace PhotoCaptureLab
             if (float.TryParse(Arg("-pclSettleSeconds"), out var settle))
             {
                 m_Resilient.SettleTime = TimeSpan.FromSeconds(settle);
+            }
+            if (float.TryParse(Arg("-pclMrcWait"), out var mrcWait))
+            {
+                m_Resilient.MixedRealityCaptureWait = TimeSpan.FromSeconds(mrcWait);
+            }
+            if (float.TryParse(Arg("-pclMrcBefore"), out var mrcBefore))
+            {
+                MixedRealityCaptureMonitor.Simulate(MixedRealityCaptureState.Recording);
+                Invoke(nameof(SimulateMrcStop), mrcBefore);
+            }
+            if (Enum.TryParse<CaptureStage>(Arg("-pclMrcDuring"), out var mrcDuring))
+            {
+                m_Resilient.StageChanged += stage =>
+                {
+                    if (stage == mrcDuring && MixedRealityCaptureMonitor.State != MixedRealityCaptureState.Recording)
+                    {
+                        MixedRealityCaptureMonitor.Simulate(MixedRealityCaptureState.Recording);
+                    }
+                };
             }
             if (float.TryParse(Arg("-pclSteadySeconds"), out var steady))
             {
@@ -115,6 +138,8 @@ namespace PhotoCaptureLab
                 m_Head.Rotate(0f, 30f * Time.unscaledDeltaTime, 0f);
             }
         }
+
+        void SimulateMrcStop() => MixedRealityCaptureMonitor.Simulate(MixedRealityCaptureState.Idle);
 
         void Quit()
         {
@@ -218,7 +243,8 @@ namespace PhotoCaptureLab
 
         async Task ResilientAsync()
         {
-            var outcome = await m_Resilient.CaptureFrameAsync(OnFrame);
+            var parameters = new CameraParameters { hologramOpacity = 0f, pixelFormat = CapturePixelFormat.BGRA32 };
+            var outcome = await m_Resilient.CaptureFrameAsync(parameters, OnFrame, Arg("-pclHolograms") == "1");
             Print($"resilient: {outcome} \"{outcome.ToDisplayText()}\" | {PhotoCaptureNativeState.Read()}");
         }
 

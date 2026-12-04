@@ -14,6 +14,7 @@ namespace PhotoCaptureLab
                 case CaptureStage.WaitingForPreviousCapture: return "Waiting for the previous photo...";
                 case CaptureStage.CheckingNativeState: return "Checking the camera...";
                 case CaptureStage.CheckingCameraUsage: return "Checking whether another app is using the camera...";
+                case CaptureStage.WaitingForMixedRealityCapture: return "Waiting for the mixed reality recording or stream to stop...";
                 case CaptureStage.Creating: return "Opening the camera...";
                 case CaptureStage.StartingPhotoMode: return "Starting the camera...";
                 case CaptureStage.Settling: return "Hold still...";
@@ -37,6 +38,7 @@ namespace PhotoCaptureLab
                 case CaptureStatus.Canceled: return "Photo canceled";
                 case CaptureStatus.SubsystemPoisoned: return "The camera is stuck. Restart the app.";
                 case CaptureStatus.NotSteady: return "Hold still and try again";
+                case CaptureStatus.Interrupted: return "A mixed reality recording or stream took the camera. Try again.";
                 default: return status.ToString();
             }
         }
@@ -48,6 +50,10 @@ namespace PhotoCaptureLab
             if (outcome.Status == CaptureStatus.CameraUnavailable && outcome.Detail != null && outcome.Detail.StartsWith(inUse))
             {
                 return $"The camera is in use by {outcome.Detail.Substring(inUse.Length)}. Close it and try again.";
+            }
+            if (outcome.Status == CaptureStatus.CameraUnavailable && outcome.Detail == "Mixed Reality Capture is recording")
+            {
+                return "A mixed reality recording or stream is using the camera. Stop it and try again.";
             }
             return outcome.Status.ToDisplayText();
         }

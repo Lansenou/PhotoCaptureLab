@@ -80,6 +80,16 @@ arrives, so every callback needs a timeout.
   results into short status text (`stage.ToDisplayText()`). With a simulated head turning at 30 deg/s, 3 s steady:
   no turn took the photo after 3.00 s, a 2 s turn after 4.94 s, and a
   continuous turn returned `NotSteady` at 10 s.
+- `MixedRealityCaptureMonitor.cs`: HoloLens (UWP) listener on
+  `Windows.Media.Capture.AppCapture`, which reports system Mixed Reality Capture:
+  Start menu, voice, Device Portal live stream, Miracast. With
+  `SkipWhenCameraInUse`, the wrapper waits up to `MixedRealityCaptureWait` for
+  MRC to stop, then reports `CameraUnavailable`. MRC starting between `Creating`
+  and the photo stops photo mode and returns `Interrupted`
+  (`CancelWhenMixedRealityCaptureStarts`); every change is recorded with its
+  stage in `CaptureOutcome.MixedRealityCapture`. With `showHolograms` the photo
+  itself goes through MRC, so changes are only recorded. Elsewhere the state is
+  `Unavailable`.
 - `CameraUsage.cs`: asks Windows' camera consent store which apps are
   streaming, so the wrapper can skip PhotoCapture while the camera is busy.
   Desktop only; returns empty on UWP.

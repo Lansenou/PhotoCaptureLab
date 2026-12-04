@@ -17,6 +17,11 @@ namespace PhotoCaptureLab
         SubsystemPoisoned,
         /// <summary>The Settle check returned false; photo mode was stopped without a photo.</summary>
         NotSteady,
+        /// <summary>
+        /// System Mixed Reality Capture started before the photo arrived (CancelWhenMixedRealityCaptureStarts);
+        /// photo mode was stopped without a photo. CaptureOutcome.MixedRealityCapture names the stage.
+        /// </summary>
+        Interrupted,
     }
 
     /// <summary>Progress of one capture, reported through ResilientPhotoCapture.StageChanged.</summary>
@@ -25,6 +30,7 @@ namespace PhotoCaptureLab
         WaitingForPreviousCapture,
         CheckingNativeState,
         CheckingCameraUsage,
+        WaitingForMixedRealityCapture,
         Creating,
         StartingPhotoMode,
         Settling,
@@ -42,11 +48,21 @@ namespace PhotoCaptureLab
         /// <summary>The parameters passed to StartPhotoModeAsync, with any zero resolution already filled in.</summary>
         public CameraParameters Parameters;
         public bool RepairedNativeState;
+        /// <summary>
+        /// System Mixed Reality Capture seen during this capture, for example
+        /// "recording before create; stopped during WaitingForMixedRealityCapture; started during TakingPhoto".
+        /// Null when nothing was seen or AppCapture is unavailable (outside UWP).
+        /// </summary>
+        public string MixedRealityCapture;
         public string Detail;
 
         public override string ToString() =>
             $"{Status} {Parameters.cameraResolutionWidth}x{Parameters.cameraResolutionHeight} {Parameters.pixelFormat} start={Hr.Describe(StartHResult)} capture={Hr.Describe(CaptureHResult)} stop={Hr.Describe(StopHResult)}"
-            + (RepairedNativeState ? " repaired-native-state" : "") + (Detail != null ? " " + Detail : "");
+            + (RepairedNativeState ? " repaired-native-state" : "") + (MixedRealityCapture != null ? " mrc=[" + MixedRealityCapture + "]" : "")
+            + (Detail != null ? " " + Detail : "");
+
+        internal void NoteMixedRealityCapture(string note) =>
+            MixedRealityCapture = MixedRealityCapture == null ? note : MixedRealityCapture + "; " + note;
     }
 
     /// <summary>
@@ -89,7 +105,24 @@ namespace PhotoCaptureLab
         /// ct => HeadSteadiness.WaitUntilSteadyAsync(Camera.main.transform, ..., ct).
         /// </summary>
         public Func<CancellationToken, Task<bool>> Settle;
+
+        /// <summary>
+        /// UWP: how long to wait for system Mixed Reality Capture (Start menu, voice, Device Portal
+        /// stream, Miracast) to stop before giving up with CameraUnavailable. Zero gives up at once.
+        /// Only checked when SkipWhenCameraInUse is true.
+        /// </summary>
+        public TimeSpan MixedRealityCaptureWait = TimeSpan.Zero;
+
+        /// <summary>
+        /// UWP: when system Mixed Reality Capture starts between Creating and the photo arriving, stop
+        /// photo mode and return Interrupted instead of risking a hung callback. Ignored when
+        /// showHolograms is true, because that photo is itself composed by MRC and might be what
+        /// AppCapture reports; such changes are only recorded in CaptureOutcome.MixedRealityCapture.
+        /// </summary>
+        public bool CancelWhenMixedRealityCaptureStarts = true;
         public Action<string> Log = Debug.Log;
+
+        CaptureStage m_Stage;
 
         /// <summary>
         /// Raised as each capture moves through its stages, ending with Done. Raised on the thread
@@ -183,6 +216,10 @@ namespace PhotoCaptureLab
                     outcome.Detail = "in use by " + string.Join(", ", users);
                     return outcome;
                 }
+                if (!await MixedRealityCaptureIdleAsync(outcome, cancellationToken))
+                {
+                    return outcome;
+                }
             }
             var resolution = PhotoCapture.SupportedResolutions.OrderByDescending(r => r.width * r.height).FirstOrDefault();
             if (resolution.width == 0)
@@ -198,6 +235,77 @@ namespace PhotoCaptureLab
             }
             outcome.Parameters = parameters;
 
+            var interrupted = false;
+            using (var interrupt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                void OnMixedRealityCapture(MixedRealityCaptureState state)
+                {
+                    var stage = m_Stage;
+                    outcome.NoteMixedRealityCapture($"{(state == MixedRealityCaptureState.Recording ? "started" : "stopped")} during {stage}");
+                    Log($"[PhotoCapture] Mixed Reality Capture {state} during {stage}");
+                    var beforePhoto = stage >= CaptureStage.Creating && stage <= CaptureStage.TakingPhoto;
+                    if (state == MixedRealityCaptureState.Recording && beforePhoto && CancelWhenMixedRealityCaptureStarts && !showHolograms)
+                    {
+                        interrupted = true;
+                        interrupt.Cancel();
+                    }
+                }
+                MixedRealityCaptureMonitor.Changed += OnMixedRealityCapture;
+                try
+                {
+                    await CaptureCameraAsync(outcome, parameters, showHolograms, onFrame, interrupt.Token);
+                }
+                finally
+                {
+                    MixedRealityCaptureMonitor.Changed -= OnMixedRealityCapture;
+                }
+            }
+            if (interrupted && outcome.Status == CaptureStatus.Canceled && !cancellationToken.IsCancellationRequested)
+            {
+                outcome.Status = CaptureStatus.Interrupted;
+                outcome.Detail = "Mixed Reality Capture started before the photo; photo mode stopped";
+            }
+            return outcome;
+        }
+
+        /// <summary>
+        /// False, with CameraUnavailable, when system Mixed Reality Capture is still recording after
+        /// MixedRealityCaptureWait. Polls once per frame on the calling thread.
+        /// </summary>
+        async Task<bool> MixedRealityCaptureIdleAsync(CaptureOutcome outcome, CancellationToken cancellationToken)
+        {
+            if (await MixedRealityCaptureMonitor.GetStateAsync() != MixedRealityCaptureState.Recording)
+            {
+                return true;
+            }
+            outcome.NoteMixedRealityCapture("recording before create");
+            if (MixedRealityCaptureWait > TimeSpan.Zero)
+            {
+                Report(CaptureStage.WaitingForMixedRealityCapture);
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                while (MixedRealityCaptureMonitor.State == MixedRealityCaptureState.Recording && clock.Elapsed < MixedRealityCaptureWait)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        outcome.Status = CaptureStatus.Canceled;
+                        return false;
+                    }
+                    await Task.Yield();
+                }
+                if (MixedRealityCaptureMonitor.State != MixedRealityCaptureState.Recording)
+                {
+                    outcome.NoteMixedRealityCapture($"stopped after {clock.Elapsed.TotalSeconds:F1} s");
+                    return true;
+                }
+            }
+            outcome.Status = CaptureStatus.CameraUnavailable;
+            outcome.Detail = "Mixed Reality Capture is recording";
+            return false;
+        }
+
+        async Task CaptureCameraAsync(CaptureOutcome outcome, CameraParameters parameters, bool showHolograms,
+            Action<PhotoCaptureFrame> onFrame, CancellationToken cancellationToken)
+        {
             PhotoCapture capture;
             try
             {
@@ -207,13 +315,13 @@ namespace PhotoCaptureLab
             catch (Exception e) when (e is TimeoutException || e is OperationCanceledException)
             {
                 Fail(outcome, e);
-                return outcome;
+                return;
             }
             if (capture == null)
             {
                 outcome.Status = CaptureStatus.NoCamera;
                 outcome.Detail = "CreateAsync returned null";
-                return outcome;
+                return;
             }
 
             var started = false;
@@ -227,7 +335,7 @@ namespace PhotoCaptureLab
                 if (!start.success)
                 {
                     outcome.Status = CaptureStatus.CameraUnavailable;
-                    return outcome;
+                    return;
                 }
                 started = true;
 
@@ -237,7 +345,7 @@ namespace PhotoCaptureLab
                     if (!await Settle(cancellationToken))
                     {
                         outcome.Status = CaptureStatus.NotSteady;
-                        return outcome;
+                        return;
                     }
                     cancellationToken.ThrowIfCancellationRequested();
                 }
@@ -297,7 +405,6 @@ namespace PhotoCaptureLab
                     outcome.Detail = (outcome.Detail + " photo kept; later captures need a repair or restart").Trim();
                 }
             }
-            return outcome;
         }
 
         bool EnsureNotPoisoned(CaptureOutcome outcome, string when)
@@ -324,6 +431,7 @@ namespace PhotoCaptureLab
 
         void Report(CaptureStage stage)
         {
+            m_Stage = stage;
             try
             {
                 StageChanged?.Invoke(stage);
