@@ -46,10 +46,9 @@ namespace PhotoCaptureLab
         /// <summary>The status text, naming the other apps when Windows reported them using the camera.</summary>
         public static string ToDisplayText(this CaptureOutcome outcome)
         {
-            const string inUse = "in use by ";
-            if (outcome.Status == CaptureStatus.CameraUnavailable && outcome.Detail != null && outcome.Detail.StartsWith(inUse))
+            if ((outcome.Status == CaptureStatus.CameraUnavailable || outcome.Status == CaptureStatus.Timeout) && outcome.OtherCameraApps != null)
             {
-                return $"The camera is in use by {outcome.Detail.Substring(inUse.Length)}. Close it and try again.";
+                return $"The camera is in use by {outcome.OtherCameraApps}. Close it and try again.";
             }
             if (outcome.Status == CaptureStatus.CameraUnavailable && outcome.Detail == "Mixed Reality Capture is recording")
             {

@@ -78,11 +78,15 @@ capture.StageChanged += stage => statusText.text = stage.ToDisplayText();
 using (var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
 using (var result = await capture.CaptureAsync(ResilientPhotoCapture.DefaultParameters, cancellationToken: cancel.Token))
 {
-    statusText.text = result.Outcome.ToDisplayText();
+    statusText.text = result.Captured ? "" : result.Outcome.ToDisplayText();
+    if (!result.Captured)
+    {
+        _ = ClearAfter(statusText.text, TimeSpan.FromSeconds(2));
+    }
     switch (result.Status)
     {
         case CaptureStatus.Captured: Show(result.Texture); break;
-        case CaptureStatus.CameraUnavailable: // another app or MRC has the camera
+        case CaptureStatus.CameraUnavailable: // another app or MRC has the camera; see Outcome.OtherCameraApps
         case CaptureStatus.Interrupted:       // MRC started before the photo
         case CaptureStatus.Timeout:           // retry later; the stuck state is already repaired
         case CaptureStatus.NotSteady:
@@ -93,6 +97,22 @@ using (var result = await capture.CaptureAsync(ResilientPhotoCapture.DefaultPara
     Debug.Log(result.Outcome); // status, HRESULTs, parameters, MRC changes, detail
 }
 ```
+
+```csharp
+// A failure message stays for 2 s, unless a newer capture has replaced it.
+async Task ClearAfter(string shown, TimeSpan linger)
+{
+    await Task.Delay(linger);
+    if (statusText.text == shown)
+    {
+        statusText.text = "";
+    }
+}
+```
+
+Show players `ToDisplayText()`, not `Log`: `Log` (default `Debug.Log`) is
+developer diagnostics with HRESULTs and native state. `Debug.Log(result.Outcome)`
+gives the same detail for one capture.
 
 `StageChanged` and `Settle` are the only delegates left: they report progress
 and decide when to shoot while the capture runs, so they cannot be part of the
@@ -181,7 +201,7 @@ arrives, so every callback needs a timeout.
 - `MixedRealityCaptureMonitor.cs`: HoloLens (UWP) listener on
   `Windows.Media.Capture.AppCapture`, which reports system Mixed Reality Capture:
   Start menu, voice, Device Portal live stream, Miracast. With
-  `SkipWhenCameraInUse`, the wrapper waits up to `MixedRealityCaptureWait` for
+  `SkipWhenMixedRealityCaptureRecording` (default on), the wrapper waits up to `MixedRealityCaptureWait` for
   MRC to stop, then reports `CameraUnavailable`. MRC starting between `Creating`
   and the photo stops photo mode and returns `Interrupted`
   (`CancelWhenMixedRealityCaptureStarts`); every change is recorded with its
@@ -189,8 +209,11 @@ arrives, so every callback needs a timeout.
   itself goes through MRC, so changes are only recorded. Elsewhere the state is
   `Unavailable`.
 - `CameraUsage.cs`: asks Windows' camera consent store which apps are
-  streaming, so the wrapper can skip PhotoCapture while the camera is busy.
-  Desktop only; returns empty on UWP.
+  streaming. The wrapper records them in `CaptureOutcome.OtherCameraApps` and
+  names them when a capture fails or times out. It refuses to open the camera
+  only with `SkipWhenCameraInUse` (default off): Frame Server shares most
+  cameras, so with OBS streaming the C920 PhotoCapture still works, while the
+  Windows Camera app hangs the callbacks. Desktop only; returns empty on UWP.
 - `PhotoCaptureHarness.cs`: buttons or `-pclScenario naive|resilient|retry|selftest`.
 - `Editor/LabBuild.cs`: batch Win64 player build into `Build/`.
 - `Editor/UwpCompileCheck.cs`: batch UWP script compile on 2022.3.
@@ -224,9 +247,10 @@ use a different code shape, and the scan correctly reports them as Unsupported.
     first attempt after the Camera app closed.
   - A fresh instance's `StartPhotoModeAsync` and `StopPhotoModeAsync` return
     0x80004005 while the state is stuck, as the disassembly predicted.
-  - With `SkipWhenCameraInUse` on (the default), the wrapper reports
-    CameraUnavailable from the consent store instead of waiting 20 s for the
-    hung callbacks.
+  - With `SkipWhenCameraInUse` on, the wrapper reports CameraUnavailable from
+    the consent store instead of waiting 20 s for the hung callbacks. It is off
+    by default since 0.5.1: OBS listed in the consent store blocked captures
+    that work.
 - Verified live, 2022.3.32f1 UWP x64 il2cpp development player on the desktop
   (`Editor/UwpBuild.cs`), C920: the scan finds the globals in UnityPlayer.dll
   (state 1 during the photo, 3 after), the photo is captured, and AppCapture

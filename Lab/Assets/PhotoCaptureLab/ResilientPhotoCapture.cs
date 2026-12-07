@@ -54,12 +54,20 @@ namespace PhotoCaptureLab
         /// Null when nothing was seen or AppCapture is unavailable (outside UWP).
         /// </summary>
         public string MixedRealityCapture;
+
+        /// <summary>
+        /// Other apps Windows' camera consent store listed as using the camera before the capture,
+        /// for example "obs64.exe". Null when none, or on UWP where the store is not readable. Frame
+        /// Server shares most cameras, so a listed app does not mean PhotoCapture will fail; when it
+        /// does fail or time out, this names the likely reason.
+        /// </summary>
+        public string OtherCameraApps;
         public string Detail;
 
         public override string ToString() =>
             $"{Status} {Parameters.cameraResolutionWidth}x{Parameters.cameraResolutionHeight} {Parameters.pixelFormat} start={Hr.Describe(StartHResult)} capture={Hr.Describe(CaptureHResult)} stop={Hr.Describe(StopHResult)}"
             + (RepairedNativeState ? " repaired-native-state" : "") + (MixedRealityCapture != null ? " mrc=[" + MixedRealityCapture + "]" : "")
-            + (Detail != null ? " " + Detail : "");
+            + (OtherCameraApps != null ? " others=[" + OtherCameraApps + "]" : "") + (Detail != null ? " " + Detail : "");
 
         internal void NoteMixedRealityCapture(string note) =>
             MixedRealityCapture = MixedRealityCapture == null ? note : MixedRealityCapture + "; " + note;
@@ -112,8 +120,8 @@ namespace PhotoCaptureLab
     /// One photo per call through UnityEngine.Windows.WebCam.PhotoCapture, built for a camera
     /// that another application may hold:
     /// - one capture at a time per process, because Unity keeps photo mode in globals;
-    /// - no PhotoCapture call while Windows reports another app using the camera
-    ///   (SkipWhenCameraInUse), so a contention failure cannot poison the globals;
+    /// - other apps Windows reports using the camera are recorded in OtherCameraApps, and refused
+    ///   only with SkipWhenCameraInUse, because Frame Server usually shares the camera;
     /// - every native callback awaited with a timeout; with no camera, CreateAsync never calls back;
     /// - StopPhotoModeAsync only after a successful start, because Unity rejects a stop
     ///   unless s_PhotoModeState is Started;
@@ -131,7 +139,18 @@ namespace PhotoCaptureLab
         static readonly SemaphoreSlim s_Gate = new SemaphoreSlim(1, 1);
 
         public bool RepairNativeState = true;
-        public bool SkipWhenCameraInUse = true;
+        /// <summary>
+        /// Desktop: return CameraUnavailable without opening the camera while Windows lists another
+        /// app using it. Off by default: shared cameras (OBS, Teams) still take photos, while an
+        /// exclusive holder (the Windows Camera app) hangs the callbacks until CallbackTimeout.
+        /// </summary>
+        public bool SkipWhenCameraInUse;
+
+        /// <summary>
+        /// UWP: wait up to MixedRealityCaptureWait for system Mixed Reality Capture to stop, then
+        /// return CameraUnavailable without opening the camera.
+        /// </summary>
+        public bool SkipWhenMixedRealityCaptureRecording = true;
         public TimeSpan CallbackTimeout = TimeSpan.FromSeconds(10);
 
         /// <summary>
@@ -152,7 +171,7 @@ namespace PhotoCaptureLab
         /// <summary>
         /// UWP: how long to wait for system Mixed Reality Capture (Start menu, voice, Device Portal
         /// stream, Miracast) to stop before giving up with CameraUnavailable. Zero gives up at once.
-        /// Only checked when SkipWhenCameraInUse is true.
+        /// Only checked when SkipWhenMixedRealityCaptureRecording is true.
         /// </summary>
         public TimeSpan MixedRealityCaptureWait = TimeSpan.Zero;
 
@@ -215,6 +234,12 @@ namespace PhotoCaptureLab
             try
             {
                 await CaptureLockedAsync(result, parameters, showHolograms, texture, cancellationToken);
+                var outcome = result.Outcome;
+                if (outcome.OtherCameraApps != null && !SkipWhenCameraInUse
+                    && (outcome.Status == CaptureStatus.Timeout || outcome.Status == CaptureStatus.CameraUnavailable))
+                {
+                    outcome.AddDetail("camera also in use by " + outcome.OtherCameraApps);
+                }
                 return result;
             }
             finally
@@ -238,20 +263,29 @@ namespace PhotoCaptureLab
                 outcome.Status = CaptureStatus.Canceled;
                 return;
             }
-            if (SkipWhenCameraInUse)
+            Report(CaptureStage.CheckingCameraUsage);
+            var users = CameraUsage.OtherAppsUsingCamera();
+            if (users.Count > 0)
             {
-                Report(CaptureStage.CheckingCameraUsage);
-                var users = CameraUsage.OtherAppsUsingCamera();
-                if (users.Count > 0)
+                outcome.OtherCameraApps = string.Join(", ", users);
+                if (SkipWhenCameraInUse)
                 {
                     outcome.Status = CaptureStatus.CameraUnavailable;
-                    outcome.Detail = "in use by " + string.Join(", ", users);
+                    outcome.Detail = "in use by " + outcome.OtherCameraApps;
                     return;
                 }
+            }
+            // GetStateAsync also starts the AppCapture listener that CancelWhenMixedRealityCaptureStarts needs.
+            if (SkipWhenMixedRealityCaptureRecording)
+            {
                 if (!await MixedRealityCaptureIdleAsync(outcome, cancellationToken))
                 {
                     return;
                 }
+            }
+            else if (await MixedRealityCaptureMonitor.GetStateAsync() == MixedRealityCaptureState.Recording)
+            {
+                outcome.NoteMixedRealityCapture("recording before create");
             }
             var resolution = PhotoCapture.SupportedResolutions.OrderByDescending(r => r.width * r.height).FirstOrDefault();
             if (resolution.width == 0)

@@ -84,7 +84,7 @@ namespace PhotoCaptureLab
             Print($"Unity {Application.unityVersion} {(Application.isEditor ? "Editor" : "Player")} {PhotoCaptureNativeState.Read()}");
             Print("camera in use by: [" + string.Join(", ", CameraUsage.OtherAppsUsingCamera()) + "]");
             m_Resilient.RepairNativeState = Arg("-pclRepair") != "0";
-            m_Resilient.SkipWhenCameraInUse = Arg("-pclSkipInUse") != "0";
+            m_Resilient.SkipWhenCameraInUse = Arg("-pclSkipInUse") == "1";
             if (float.TryParse(Arg("-pclRetrySeconds"), out var seconds))
             {
                 m_RetrySeconds = seconds;
