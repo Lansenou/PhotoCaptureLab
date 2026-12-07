@@ -1,0 +1,30 @@
+{
+  "name": "com.lansenou.photocapturelab",
+  "version": "0.8.0",
+  "displayName": "PhotoCaptureLab",
+  "description": "A resilient wrapper for UnityEngine.Windows.WebCam.PhotoCapture on Windows and HoloLens. It times out lost callbacks, repairs the native state a failed capture leaves behind, retries after a Mixed Reality Capture stream takes the camera, and returns the outcome, frame and texture from one async call.",
+  "unity": "2022.3",
+  "license": "MIT",
+  "keywords": [
+    "photocapture",
+    "webcam",
+    "hololens",
+    "mixed reality capture",
+    "camera"
+  ],
+  "author": {
+    "name": "Lansenou",
+    "url": "https://github.com/Lansenou"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Lansenou/PhotoCaptureLab.git",
+    "directory": "Lab/Assets/Plugins/PhotoCaptureLab"
+  },
+  "documentationUrl": "https://github.com/Lansenou/PhotoCaptureLab#readme",
+  "changelogUrl": "https://github.com/Lansenou/PhotoCaptureLab/blob/main/Lab/Assets/Plugins/PhotoCaptureLab/CHANGELOG.md",
+  "licensesUrl": "https://github.com/Lansenou/PhotoCaptureLab/blob/main/LICENSE",
+  "dependencies": {
+    "com.unity.modules.vr": "1.0.0"
+  }
+}

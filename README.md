@@ -4,12 +4,35 @@ Root cause, repro harness, and a contention-safe wrapper for
 `UnityEngine.Windows.WebCam.PhotoCapture` getting permanently stuck after one
 failed capture while another app holds the camera.
 
+## Install
+
+The library is the UPM package `com.lansenou.photocapturelab` (MIT). Install it
+one of three ways:
+
+- **Git URL.** Package Manager, `+`, "Install package from git URL...":
+  `https://github.com/Lansenou/PhotoCaptureLab.git?path=/Lab/Assets/Plugins/PhotoCaptureLab#v0.8.0`.
+  Drop `#v0.8.0` to follow `main`.
+- **Scoped registry.** Project Settings, Package Manager, add a scoped registry
+  with URL `https://unity.lansenou.com` and scope `com.lansenou`, then install
+  "PhotoCaptureLab" from "My Registries". In `Packages/manifest.json` that is:
+
+  ```json
+  "scopedRegistries": [
+    { "name": "Lansenou", "url": "https://unity.lansenou.com", "scopes": ["com.lansenou"] }
+  ],
+  "dependencies": { "com.lansenou.photocapturelab": "0.8.0" }
+  ```
+
+- **unitypackage.** Import a release `.unitypackage`; the scripts land in
+  `Assets/Plugins/PhotoCaptureLab`. To upgrade, delete that folder first:
+  Unity matches assets by GUID and would otherwise keep an older file layout.
+  Switching to the UPM package also needs that folder deleted, since both
+  define the same assembly.
+
 ## Usage
 
-Import a release `.unitypackage`, or copy `Lab/Assets/Plugins/PhotoCaptureLab`
-into your project. Either way the scripts land in
-`Assets/Plugins/PhotoCaptureLab` and compile into their own `PhotoCaptureLab`
-assembly (`PhotoCaptureLab.asmdef`, auto-referenced, all platforms). Code in
+The scripts compile into their own `PhotoCaptureLab` assembly
+(`PhotoCaptureLab.asmdef`, auto-referenced, all platforms). Code in
 `Assembly-CSharp` sees it without setup; your own asmdefs add a reference to
 `PhotoCaptureLab`. Keep one `ResilientPhotoCapture`, and call it from Unity's
 main thread. Every call returns a `CaptureResult` with the `CaptureOutcome`, the
@@ -88,7 +111,7 @@ using (var result = await capture.CaptureAsync(ResilientPhotoCapture.DefaultPara
     {
         case CaptureStatus.Captured: Show(result.Texture); break;
         case CaptureStatus.CameraUnavailable: // another app or MRC has the camera; see Outcome.OtherCameraApps
-        case CaptureStatus.Interrupted:       // MRC started before the photo
+        case CaptureStatus.Interrupted:       // MRC started before the photo, also on the retry
         case CaptureStatus.Timeout:           // retry later; the stuck state is already repaired
         case CaptureStatus.NotSteady:
             break;
@@ -105,6 +128,18 @@ in `Awake`); every capture on that instance then updates the text. Show players
 diagnostics with HRESULTs and native state. `Debug.Log(result.Outcome)` gives
 the same detail for one capture. `StageChanged` gives the raw `CaptureStage`
 if you want your own wording (`stage.ToDisplayText()` is the built-in one).
+
+When Mixed Reality Capture starts mid-capture (Start menu, voice, or a Device
+Portal live stream), photo mode stops without a photo. The wrapper then shows
+"A mixed reality stream started. Trying again...", waits
+`RetryDelayAfterInterruption` (1 s) and captures again next to the running
+stream, up to `RetriesAfterInterruption` times (default 1; 0 returns
+`Interrupted` at once). The retry does not refuse or wait for MRC that is
+already recording; only a new MRC start interrupts it. `Outcome.Attempts`
+counts the tries. Microsoft's HoloLens 2 docs say an app that takes the camera
+exclusively makes MRC stop using it, and MRC that starts while an app holds it
+runs read-only; which of these happens to the stream during the retry depends
+on how Unity opens the camera. This path has not been tested on a device yet.
 
 `StageChanged`, `StatusTextChanged` and `Settle` are the only delegates left: they report progress
 and decide when to shoot while the capture runs, so they cannot be part of the

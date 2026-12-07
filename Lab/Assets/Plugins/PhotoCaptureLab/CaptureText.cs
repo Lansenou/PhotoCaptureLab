@@ -15,6 +15,7 @@ namespace PhotoCaptureLab
                 case CaptureStage.CheckingNativeState: return "Checking the camera...";
                 case CaptureStage.CheckingCameraUsage: return "Checking whether another app is using the camera...";
                 case CaptureStage.WaitingForMixedRealityCapture: return "Waiting for the mixed reality recording or stream to stop...";
+                case CaptureStage.WaitingToRetry: return "A mixed reality stream started. Trying again...";
                 case CaptureStage.Creating: return "Opening the camera...";
                 case CaptureStage.StartingPhotoMode: return "Starting the camera...";
                 case CaptureStage.Settling: return "Hold still...";

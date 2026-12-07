@@ -22,6 +22,7 @@ namespace PhotoCaptureLab
     ///   -pclMrcBefore N                      simulate system MRC recording at startup, stopping after N s
     ///   -pclMrcWait N                        resilient MixedRealityCaptureWait (default 0)
     ///   -pclMrcDuring Stage                  simulate system MRC starting when the capture reaches Stage
+    ///   -pclRetries N                        resilient RetriesAfterInterruption (default 1)
     ///   -pclStartDelay N                     resilient: wait N s before the first capture
     ///   -pclRepeat N                         resilient: capture N times, 3 s apart (default 1)
     ///   -pclQuitAfter N                      quit after N seconds
@@ -68,6 +69,10 @@ namespace PhotoCaptureLab
             {
                 MixedRealityCaptureMonitor.Simulate(MixedRealityCaptureState.Recording);
                 Invoke(nameof(SimulateMrcStop), mrcBefore);
+            }
+            if (int.TryParse(Arg("-pclRetries"), out var retries))
+            {
+                m_Resilient.RetriesAfterInterruption = retries;
             }
             if (Enum.TryParse<CaptureStage>(Arg("-pclMrcDuring"), out var mrcDuring))
             {
