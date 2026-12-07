@@ -31,9 +31,9 @@ namespace PhotoCaptureLab
 
         /// <summary>
         /// Test hook: sets the state and raises Changed on the calling thread, as if AppCapture had
-        /// reported it. A real AppCapture change overwrites it.
+        /// reported it, so MRC handling can be tried on a desktop. A real AppCapture change overwrites it.
         /// </summary>
-        internal static void Simulate(MixedRealityCaptureState state)
+        public static void Simulate(MixedRealityCaptureState state)
         {
             s_State = state;
             Changed?.Invoke(state);

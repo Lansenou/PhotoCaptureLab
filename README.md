@@ -6,8 +6,12 @@ failed capture while another app holds the camera.
 
 ## Usage
 
-Copy the scripts from `Lab/Assets/PhotoCaptureLab` (or import a release
-`.unitypackage`), keep one `ResilientPhotoCapture`, and call it from Unity's
+Import a release `.unitypackage`, or copy `Lab/Assets/Plugins/PhotoCaptureLab`
+into your project. Either way the scripts land in
+`Assets/Plugins/PhotoCaptureLab` and compile into their own `PhotoCaptureLab`
+assembly (`PhotoCaptureLab.asmdef`, auto-referenced, all platforms). Code in
+`Assembly-CSharp` sees it without setup; your own asmdefs add a reference to
+`PhotoCaptureLab`. Keep one `ResilientPhotoCapture`, and call it from Unity's
 main thread. Every call returns a `CaptureResult` with the `CaptureOutcome`, the
 `PhotoCaptureFrame` and the `Texture2D`; there are no callbacks.
 
@@ -147,7 +151,11 @@ Same logic in 2022.3.32f1 (UWP ARM64, the HoloLens 2 player), 2022.3.62f3 and
 Also observed: with no camera present, the `CreateAsync` callback never
 arrives, so every callback needs a timeout.
 
-## What is in Lab/Assets/PhotoCaptureLab
+## What is in the lab
+
+The library is in `Lab/Assets/Plugins/PhotoCaptureLab`, with
+`PhotoCaptureLab.asmdef`; the harness and editor scripts are in
+`Lab/Assets/PhotoCaptureLab`.
 
 - `ResilientPhotoCapture.cs`: `CaptureAsync(cameraParameters, showHolograms,
   texture)` returns a disposable `CaptureResult`: `Outcome`, `Frame` (the
