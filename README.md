@@ -4,6 +4,100 @@ Root cause, repro harness, and a contention-safe wrapper for
 `UnityEngine.Windows.WebCam.PhotoCapture` getting permanently stuck after one
 failed capture while another app holds the camera.
 
+## Usage
+
+Copy the scripts from `Lab/Assets/PhotoCaptureLab` (or import a release
+`.unitypackage`), keep one `ResilientPhotoCapture`, and call it from Unity's
+main thread. Every call returns a `CaptureResult` with the `CaptureOutcome`, the
+`PhotoCaptureFrame` and the `Texture2D`; there are no callbacks.
+
+Take a photo into a texture:
+
+```csharp
+using PhotoCaptureLab;
+
+var capture = new ResilientPhotoCapture();
+using (var result = await capture.CaptureAsync())
+{
+    if (result.Captured)
+    {
+        rawImage.texture = result.Texture; // yours: Destroy it when done
+    }
+    else
+    {
+        Debug.Log($"{result.Status}: {result.Outcome.ToDisplayText()}");
+    }
+} // disposes the PhotoCaptureFrame
+```
+
+Pass your own `CameraParameters`, reuse a texture, and read the frame:
+
+```csharp
+var parameters = new CameraParameters
+{
+    cameraResolutionWidth = 1920,  // 0 = highest supported
+    cameraResolutionHeight = 1080,
+    hologramOpacity = 1f,
+    pixelFormat = CapturePixelFormat.BGRA32, // Texture needs BGRA32
+};
+using (var result = await capture.CaptureAsync(parameters, showHolograms: true, texture: m_Photo))
+{
+    if (!result.Captured)
+    {
+        return;
+    }
+    var frame = result.Frame; // still valid after photo mode stopped
+    if (frame.hasLocationData && frame.TryGetCameraToWorldMatrix(out var cameraToWorld)
+        && frame.TryGetProjectionMatrix(out var projection))
+    {
+        PlacePhoto(cameraToWorld, projection);
+    }
+    var bytes = new List<byte>(frame.dataLength);
+    frame.CopyRawImageDataIntoBuffer(bytes);
+    Debug.Log(result.Outcome.Parameters.cameraResolutionWidth); // the parameters actually used
+}
+```
+
+With another `pixelFormat` (NV12, JPEG), `Texture` is null and `Outcome.Detail`
+says why; read the bytes from `Frame`. Set `UploadToTexture = false` to skip the
+upload.
+
+Status text, a steady head, and a timeout:
+
+```csharp
+var capture = new ResilientPhotoCapture
+{
+    CallbackTimeout = TimeSpan.FromSeconds(10),
+    Settle = ct => HeadSteadiness.WaitUntilSteadyAsync(Camera.main.transform,
+        TimeSpan.FromSeconds(3), maxDegrees: 2f, maxMeters: 0.02f,
+        giveUpAfter: TimeSpan.FromSeconds(10), ct, p => loaderBar.fillAmount = p),
+    MixedRealityCaptureWait = TimeSpan.FromSeconds(3),
+};
+capture.StageChanged += stage => statusText.text = stage.ToDisplayText();
+
+using (var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+using (var result = await capture.CaptureAsync(ResilientPhotoCapture.DefaultParameters, cancellationToken: cancel.Token))
+{
+    statusText.text = result.Outcome.ToDisplayText();
+    switch (result.Status)
+    {
+        case CaptureStatus.Captured: Show(result.Texture); break;
+        case CaptureStatus.CameraUnavailable: // another app or MRC has the camera
+        case CaptureStatus.Interrupted:       // MRC started before the photo
+        case CaptureStatus.Timeout:           // retry later; the stuck state is already repaired
+        case CaptureStatus.NotSteady:
+            break;
+        case CaptureStatus.SubsystemPoisoned: // repair off or unsupported: restart the app
+            break;
+    }
+    Debug.Log(result.Outcome); // status, HRESULTs, parameters, MRC changes, detail
+}
+```
+
+`StageChanged` and `Settle` are the only delegates left: they report progress
+and decide when to shoot while the capture runs, so they cannot be part of the
+final result.
+
 ## Symptom
 
 After one failed photo, every new `PhotoCapture` instance fails until the app
@@ -47,12 +141,16 @@ arrives, so every callback needs a timeout.
 
 ## What is in Lab/Assets/PhotoCaptureLab
 
-- `ResilientPhotoCapture.cs`: `CaptureFrameAsync(frame => ...)` hands you the
-  `PhotoCaptureFrame` while photo mode runs.
-  `CaptureFrameAsync(cameraParameters, frame => ..., showHolograms)` takes your
+- `ResilientPhotoCapture.cs`: `CaptureAsync(cameraParameters, showHolograms,
+  texture)` returns a disposable `CaptureResult`: `Outcome`, `Frame` (the
+  `PhotoCaptureFrame`, readable until the result is disposed) and `Texture`
+  (uploaded while photo mode runs, BGRA32 only). It takes your
   `CameraParameters` unchanged, except that a zero resolution becomes the
   highest supported one. `CaptureOutcome.Parameters` returns the parameters
-  actually used. It captures one photo at a time,
+  actually used. The frame outliving `StopPhotoModeAsync` and `Dispose` comes
+  from the UnityPlayer disassembly: the native frame holds its own reference to
+  the image buffer and its own matrices, and only `PhotoCaptureFrame.Dispose`
+  releases them. It captures one photo at a time,
   times out every callback, stops only after a successful start, decodes
   HRESULTs, and checks for and repairs the stuck state after `Dispose`.
   `StageChanged` reports each step (`Creating`, `StartingPhotoMode`,
@@ -137,6 +235,10 @@ use a different code shape, and the scan correctly reports them as Unsupported.
   instead of `GetModuleHandleW`; v0.3.0 and earlier threw DllNotFoundException
   there. With the app's camera consent set to Deny, `PhotoCapture.SupportedResolutions`
   never returned.
+- `CaptureAsync` (0.5.0) compiles for Win64 6000.3.28f1 and UWP 2022.3.32f1 and
+  returns NoCamera with no camera attached. Reading `Frame` after the call
+  returned (the harness re-uploads it and compares with `Texture`) is not yet
+  run on a camera.
 - Not yet verified: anything on a HoloLens 2, and a real AppCapture change
   (Game Bar did not start recording from a synthetic Win+Alt+R). The MRC
   cancel paths were checked with the `-pclMrcBefore` and `-pclMrcDuring`

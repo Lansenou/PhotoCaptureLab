@@ -278,8 +278,11 @@ namespace PhotoCaptureLab
         async Task ResilientAsync()
         {
             var parameters = new CameraParameters { hologramOpacity = 0f, pixelFormat = CapturePixelFormat.BGRA32 };
-            var outcome = await m_Resilient.CaptureFrameAsync(parameters, OnFrame, Arg("-pclHolograms") == "1");
-            Print($"resilient: {outcome} \"{outcome.ToDisplayText()}\" | {PhotoCaptureNativeState.Read()}");
+            using (var result = await m_Resilient.CaptureAsync(parameters, Arg("-pclHolograms") == "1", m_LastPhoto))
+            {
+                Print($"resilient: {result.Outcome} \"{result.Outcome.ToDisplayText()}\" | {PhotoCaptureNativeState.Read()}");
+                OnResult(result);
+            }
         }
 
         /// <summary>Mean Rec. 601 luma, 0-255, of every 16th BGRA32 pixel; -1 for other formats.</summary>
@@ -301,12 +304,35 @@ namespace PhotoCaptureLab
             return count > 0 ? sum / count : -1;
         }
 
-        void OnFrame(PhotoCaptureFrame frame)
+        /// <summary>
+        /// Reads the frame after CaptureAsync returned, so photo mode has stopped and the PhotoCapture
+        /// is disposed, and checks that a second upload matches the texture made during photo mode.
+        /// </summary>
+        void OnResult(CaptureResult result)
         {
-            m_LastPhoto = m_LastPhoto != null ? m_LastPhoto : new Texture2D(2, 2, TextureFormat.BGRA32, false);
-            frame.UploadImageDataToTexture(m_LastPhoto);
+            if (result.Texture != null)
+            {
+                m_LastPhoto = result.Texture;
+            }
+            var frame = result.Frame;
+            if (frame == null)
+            {
+                return;
+            }
             var pose = frame.hasLocationData && frame.TryGetCameraToWorldMatrix(out var cameraToWorld) ? cameraToWorld.ToString("F3") : "none";
-            Print($"frame: {m_LastPhoto.width}x{m_LastPhoto.height} format={frame.pixelFormat} bytes={frame.dataLength} cameraToWorld={pose} meanLuma={MeanLuma(frame):F1}");
+            var texture = result.Texture != null ? $"{result.Texture.width}x{result.Texture.height}" : "none";
+            var again = new Texture2D(2, 2, TextureFormat.BGRA32, false);
+            try
+            {
+                frame.UploadImageDataToTexture(again);
+                var same = result.Texture != null && again.GetRawTextureData<byte>().SequenceEqual(result.Texture.GetRawTextureData<byte>());
+                Print($"frame after stop: texture={texture} format={frame.pixelFormat} bytes={frame.dataLength} cameraToWorld={pose} " +
+                    $"meanLuma={MeanLuma(frame):F1} reupload={again.width}x{again.height} sameAsTexture={same}");
+            }
+            finally
+            {
+                Destroy(again);
+            }
         }
 
         async Task RetryLoopAsync()
@@ -314,8 +340,13 @@ namespace PhotoCaptureLab
             m_Retrying = true;
             while (m_Retrying)
             {
-                var outcome = await m_Resilient.CaptureFrameAsync(OnFrame);
-                Print("retry: " + outcome);
+                CaptureOutcome outcome;
+                using (var result = await m_Resilient.CaptureAsync(ResilientPhotoCapture.DefaultParameters, false, m_LastPhoto))
+                {
+                    outcome = result.Outcome;
+                    Print("retry: " + outcome);
+                    OnResult(result);
+                }
                 if (outcome.Status == CaptureStatus.Captured)
                 {
                     break;

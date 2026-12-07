@@ -63,6 +63,49 @@ namespace PhotoCaptureLab
 
         internal void NoteMixedRealityCapture(string note) =>
             MixedRealityCapture = MixedRealityCapture == null ? note : MixedRealityCapture + "; " + note;
+
+        internal void AddDetail(string detail) => Detail = Detail == null ? detail : Detail + "; " + detail;
+    }
+
+    /// <summary>
+    /// What one ResilientPhotoCapture.CaptureAsync call produced. Dispose it to release Frame's
+    /// native image memory; Texture is yours to keep or Destroy.
+    /// </summary>
+    public sealed class CaptureResult : IDisposable
+    {
+        public CaptureResult(CaptureOutcome outcome) => Outcome = outcome;
+
+        public CaptureOutcome Outcome { get; }
+
+        public CaptureStatus Status => Outcome.Status;
+
+        public bool Captured => Outcome.Status == CaptureStatus.Captured;
+
+        /// <summary>
+        /// The photo, null when none was taken. Status is Captured whenever it is set, unless the
+        /// native state could not be repaired afterwards (SubsystemPoisoned, photo kept).
+        /// It stays readable after photo mode has stopped:
+        /// CopyRawImageDataIntoBuffer, TryGetCameraToWorldMatrix, TryGetProjectionMatrix and
+        /// UploadImageDataToTexture work until this result is disposed. The native frame holds its
+        /// own reference to the image buffer and copies of the matrices, released only by
+        /// PhotoCaptureFrame.Dispose (UnityPlayer disassembly; not yet checked on a live camera).
+        /// </summary>
+        public PhotoCaptureFrame Frame { get; internal set; }
+
+        /// <summary>
+        /// The photo uploaded into the texture passed to CaptureAsync, or a new BGRA32 texture.
+        /// Null unless Frame is set, pixelFormat is BGRA32, the only format UploadImageDataToTexture
+        /// accepts, and UploadToTexture true. The upload happens while photo mode is running.
+        /// </summary>
+        public Texture2D Texture { get; internal set; }
+
+        public void Dispose()
+        {
+            Frame?.Dispose();
+            Frame = null;
+        }
+
+        public override string ToString() => Outcome.ToString();
     }
 
     /// <summary>
@@ -120,42 +163,38 @@ namespace PhotoCaptureLab
         /// AppCapture reports; such changes are only recorded in CaptureOutcome.MixedRealityCapture.
         /// </summary>
         public bool CancelWhenMixedRealityCaptureStarts = true;
+
+        /// <summary>Upload BGRA32 photos into CaptureResult.Texture. Turn off when you only read Frame.</summary>
+        public bool UploadToTexture = true;
         public Action<string> Log = Debug.Log;
 
         CaptureStage m_Stage;
 
         /// <summary>
         /// Raised as each capture moves through its stages, ending with Done. Raised on the thread
-        /// that called CaptureFrameAsync, Unity's main thread when you call it from a MonoBehaviour.
+        /// that called CaptureAsync, Unity's main thread when you call it from a MonoBehaviour.
         /// </summary>
         public event Action<CaptureStage> StageChanged;
 
-        /// <summary>
-        /// Takes one photo and passes its PhotoCaptureFrame to onFrame while photo mode is still
-        /// running. The frame is disposed when onFrame returns, so copy what you need inside it
-        /// (UploadImageDataToTexture, CopyRawImageDataIntoBuffer, TryGetCameraToWorldMatrix,
-        /// TryGetProjectionMatrix). onFrame runs on the main thread; an exception from it is
-        /// recorded in Detail and does not skip stop or dispose.
-        /// Uses the highest supported resolution, BGRA32, and no holograms.
-        /// </summary>
-        public Task<CaptureOutcome> CaptureFrameAsync(Action<PhotoCaptureFrame> onFrame, CancellationToken cancellationToken = default) =>
-            CaptureFrameAsync(new CameraParameters { hologramOpacity = 0f, pixelFormat = CapturePixelFormat.BGRA32 }, onFrame, false, cancellationToken);
+        /// <summary>Highest supported resolution, BGRA32, no holograms.</summary>
+        public static CameraParameters DefaultParameters => new CameraParameters { hologramOpacity = 0f, pixelFormat = CapturePixelFormat.BGRA32 };
+
+        /// <summary>CaptureAsync with DefaultParameters and no holograms.</summary>
+        public Task<CaptureResult> CaptureAsync(CancellationToken cancellationToken = default) =>
+            CaptureAsync(DefaultParameters, false, null, cancellationToken);
 
         /// <summary>
-        /// CaptureFrameAsync with your CameraParameters, passed unchanged to StartPhotoModeAsync,
-        /// except that a zero cameraResolutionWidth or cameraResolutionHeight is replaced by the
-        /// highest supported resolution. Build them with an initializer, not
-        /// new CameraParameters(WebCamMode): that constructor calls SupportedResolutions.First()
-        /// and throws when no camera is present. showHolograms goes to PhotoCapture.CreateAsync; on
-        /// HoloLens also set hologramOpacity above 0 to see holograms in the photo.
+        /// Takes one photo. parameters go unchanged to StartPhotoModeAsync, except that a zero
+        /// cameraResolutionWidth or cameraResolutionHeight is replaced by the highest supported
+        /// resolution. Build them with an initializer, not new CameraParameters(WebCamMode): that
+        /// constructor calls SupportedResolutions.First() and throws when no camera is present.
+        /// showHolograms goes to PhotoCapture.CreateAsync; on HoloLens also set hologramOpacity
+        /// above 0 to see holograms in the photo. texture, when given, receives the upload instead
+        /// of a new Texture2D. Dispose the result.
         /// </summary>
-        public async Task<CaptureOutcome> CaptureFrameAsync(CameraParameters parameters, Action<PhotoCaptureFrame> onFrame,
-            bool showHolograms = false, CancellationToken cancellationToken = default)
+        public async Task<CaptureResult> CaptureAsync(CameraParameters parameters, bool showHolograms = false, Texture2D texture = null,
+            CancellationToken cancellationToken = default)
         {
-            if (onFrame == null)
-            {
-                throw new ArgumentNullException(nameof(onFrame));
-            }
             if (s_Gate.CurrentCount == 0)
             {
                 Report(CaptureStage.WaitingForPreviousCapture);
@@ -167,11 +206,16 @@ namespace PhotoCaptureLab
             catch (OperationCanceledException)
             {
                 Report(CaptureStage.Done);
-                return new CaptureOutcome { Status = CaptureStatus.Canceled, Parameters = parameters, Detail = "canceled while waiting for the previous capture" };
+                return new CaptureResult(new CaptureOutcome
+                {
+                    Status = CaptureStatus.Canceled, Parameters = parameters, Detail = "canceled while waiting for the previous capture",
+                });
             }
+            var result = new CaptureResult(new CaptureOutcome { Parameters = parameters });
             try
             {
-                return await CaptureLockedAsync(parameters, showHolograms, onFrame, cancellationToken);
+                await CaptureLockedAsync(result, parameters, showHolograms, texture, cancellationToken);
+                return result;
             }
             finally
             {
@@ -180,31 +224,19 @@ namespace PhotoCaptureLab
             }
         }
 
-        /// <summary>CaptureFrameAsync that uploads the frame into target, or a new BGRA32 texture.</summary>
-        public async Task<(CaptureOutcome, Texture2D)> CaptureToTextureAsync(Texture2D target = null, CancellationToken cancellationToken = default)
-        {
-            Texture2D texture = null;
-            var outcome = await CaptureFrameAsync(frame =>
-            {
-                texture = target != null ? target : new Texture2D(2, 2, TextureFormat.BGRA32, false);
-                frame.UploadImageDataToTexture(texture);
-            }, cancellationToken);
-            return (outcome, outcome.Status == CaptureStatus.Captured ? texture : null);
-        }
-
-        async Task<CaptureOutcome> CaptureLockedAsync(CameraParameters parameters, bool showHolograms, Action<PhotoCaptureFrame> onFrame,
+        async Task CaptureLockedAsync(CaptureResult result, CameraParameters parameters, bool showHolograms, Texture2D texture,
             CancellationToken cancellationToken)
         {
-            var outcome = new CaptureOutcome { Parameters = parameters };
+            var outcome = result.Outcome;
             Report(CaptureStage.CheckingNativeState);
             if (!EnsureNotPoisoned(outcome, "before create"))
             {
-                return outcome;
+                return;
             }
             if (cancellationToken.IsCancellationRequested)
             {
                 outcome.Status = CaptureStatus.Canceled;
-                return outcome;
+                return;
             }
             if (SkipWhenCameraInUse)
             {
@@ -214,11 +246,11 @@ namespace PhotoCaptureLab
                 {
                     outcome.Status = CaptureStatus.CameraUnavailable;
                     outcome.Detail = "in use by " + string.Join(", ", users);
-                    return outcome;
+                    return;
                 }
                 if (!await MixedRealityCaptureIdleAsync(outcome, cancellationToken))
                 {
-                    return outcome;
+                    return;
                 }
             }
             var resolution = PhotoCapture.SupportedResolutions.OrderByDescending(r => r.width * r.height).FirstOrDefault();
@@ -226,7 +258,7 @@ namespace PhotoCaptureLab
             {
                 outcome.Status = CaptureStatus.NoCamera;
                 outcome.Detail = "PhotoCapture.SupportedResolutions is empty";
-                return outcome;
+                return;
             }
             if (parameters.cameraResolutionWidth == 0 || parameters.cameraResolutionHeight == 0)
             {
@@ -253,7 +285,7 @@ namespace PhotoCaptureLab
                 MixedRealityCaptureMonitor.Changed += OnMixedRealityCapture;
                 try
                 {
-                    await CaptureCameraAsync(outcome, parameters, showHolograms, onFrame, interrupt.Token);
+                    await CaptureCameraAsync(result, parameters, showHolograms, texture, interrupt.Token);
                 }
                 finally
                 {
@@ -265,7 +297,6 @@ namespace PhotoCaptureLab
                 outcome.Status = CaptureStatus.Interrupted;
                 outcome.Detail = "Mixed Reality Capture started before the photo; photo mode stopped";
             }
-            return outcome;
         }
 
         /// <summary>
@@ -303,9 +334,10 @@ namespace PhotoCaptureLab
             return false;
         }
 
-        async Task CaptureCameraAsync(CaptureOutcome outcome, CameraParameters parameters, bool showHolograms,
-            Action<PhotoCaptureFrame> onFrame, CancellationToken cancellationToken)
+        async Task CaptureCameraAsync(CaptureResult result, CameraParameters parameters, bool showHolograms, Texture2D texture,
+            CancellationToken cancellationToken)
         {
+            var outcome = result.Outcome;
             PhotoCapture capture;
             try
             {
@@ -355,28 +387,36 @@ namespace PhotoCaptureLab
                     await Task.Delay(SettleTime, cancellationToken);
                 }
                 Report(CaptureStage.TakingPhoto);
-                var photo = await Callback<PhotoCapture.PhotoCaptureResult>(
-                    done => capture.TakePhotoAsync((r, frame) =>
-                    {
-                        try
+                // A callback after the timeout finds waiting false and disposes its own frame.
+                var waiting = true;
+                PhotoCaptureFrame taken = null;
+                try
+                {
+                    var photo = await Callback<PhotoCapture.PhotoCaptureResult>(
+                        done => capture.TakePhotoAsync((r, frame) =>
                         {
-                            if (r.success && frame != null)
+                            if (waiting && r.success && frame != null)
                             {
-                                onFrame(frame);
+                                taken = frame;
                             }
-                        }
-                        catch (Exception e)
-                        {
-                            outcome.Detail = "onFrame threw " + e;
-                        }
-                        finally
-                        {
-                            frame?.Dispose();
+                            else
+                            {
+                                frame?.Dispose();
+                            }
                             done(r);
-                        }
-                    }), "TakePhotoAsync", cancellationToken);
-                outcome.CaptureHResult = photo.hResult;
-                outcome.Status = photo.success ? CaptureStatus.Captured : CaptureStatus.CameraUnavailable;
+                        }), "TakePhotoAsync", cancellationToken);
+                    outcome.CaptureHResult = photo.hResult;
+                    outcome.Status = photo.success ? CaptureStatus.Captured : CaptureStatus.CameraUnavailable;
+                }
+                finally
+                {
+                    waiting = false;
+                }
+                if (taken != null)
+                {
+                    result.Frame = taken;
+                    UploadTexture(result, parameters, texture);
+                }
             }
             catch (Exception e) when (e is TimeoutException || e is OperationCanceledException)
             {
@@ -439,6 +479,33 @@ namespace PhotoCaptureLab
             catch (Exception e)
             {
                 Log($"[PhotoCapture] StageChanged handler threw {e}");
+            }
+        }
+
+        void UploadTexture(CaptureResult result, CameraParameters parameters, Texture2D texture)
+        {
+            if (!UploadToTexture)
+            {
+                return;
+            }
+            if (parameters.pixelFormat != CapturePixelFormat.BGRA32)
+            {
+                result.Outcome.AddDetail($"no Texture: UploadImageDataToTexture needs BGRA32, not {parameters.pixelFormat}");
+                return;
+            }
+            var target = texture != null ? texture : new Texture2D(2, 2, TextureFormat.BGRA32, false);
+            try
+            {
+                result.Frame.UploadImageDataToTexture(target);
+                result.Texture = target;
+            }
+            catch (Exception e)
+            {
+                if (target != texture)
+                {
+                    UnityEngine.Object.Destroy(target);
+                }
+                result.Outcome.AddDetail("UploadImageDataToTexture threw " + e.Message);
             }
         }
 
