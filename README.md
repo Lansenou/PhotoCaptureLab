@@ -73,8 +73,8 @@ var capture = new ResilientPhotoCapture
         giveUpAfter: TimeSpan.FromSeconds(10), ct, p => loaderBar.fillAmount = p),
     MixedRealityCaptureWait = TimeSpan.FromSeconds(3),
 };
-// Stage texts while it runs, then "" after a photo, or the failure text for
-// FailureTextDuration (default 2 s) and then "".
+// Stage texts while it runs, then "Done" or the failure text for
+// ResultTextDuration (default 2 s), then "".
 capture.StatusTextChanged += text => statusText.text = text;
 
 using (var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30)))

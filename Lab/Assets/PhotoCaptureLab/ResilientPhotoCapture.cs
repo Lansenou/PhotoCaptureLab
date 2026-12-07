@@ -197,16 +197,23 @@ namespace PhotoCaptureLab
 
         /// <summary>
         /// Player-facing status for a text field: each stage's ToDisplayText while the capture runs,
-        /// then "" after a photo, or the failure's ToDisplayText, cleared to "" after
-        /// FailureTextDuration unless a newer capture has changed it. Raised on the calling thread.
+        /// then "Done" after a photo or the failure's ToDisplayText, cleared to "" after
+        /// ResultTextDuration unless a newer capture has changed it. Raised on the calling thread.
         /// </summary>
         public event Action<string> StatusTextChanged;
 
         /// <summary>The text StatusTextChanged last raised; "" when idle.</summary>
         public string StatusText { get; private set; } = "";
 
-        /// <summary>How long a failure stays in StatusText. Zero keeps it until the next capture.</summary>
-        public TimeSpan FailureTextDuration = TimeSpan.FromSeconds(2);
+        /// <summary>How long "Done" or a failure stays in StatusText. Zero keeps it until the next capture.</summary>
+        public TimeSpan ResultTextDuration = TimeSpan.FromSeconds(2);
+
+        [Obsolete("Renamed to ResultTextDuration; it now applies to \"Done\" as well.")]
+        public TimeSpan FailureTextDuration
+        {
+            get => ResultTextDuration;
+            set => ResultTextDuration = value;
+        }
 
         int m_StatusVersion;
 
@@ -540,16 +547,17 @@ namespace PhotoCaptureLab
             }
         }
 
-        /// <summary>Empty after a photo; the failure text, cleared after FailureTextDuration, otherwise.</summary>
+        /// <summary>"Done" after a photo, otherwise the failure text; either is cleared after ResultTextDuration.</summary>
         void ShowResult(CaptureOutcome outcome)
         {
-            if (outcome == null || outcome.Status == CaptureStatus.Captured)
+            if (outcome == null)
             {
                 SetStatusText("");
                 return;
             }
-            var version = SetStatusText(outcome.ToDisplayText());
-            if (FailureTextDuration > TimeSpan.Zero)
+            var text = outcome.Status == CaptureStatus.Captured ? CaptureStage.Done.ToDisplayText() : outcome.ToDisplayText();
+            var version = SetStatusText(text);
+            if (ResultTextDuration > TimeSpan.Zero)
             {
                 ClearStatusTextAfterAsync(version);
             }
@@ -557,7 +565,7 @@ namespace PhotoCaptureLab
 
         async void ClearStatusTextAfterAsync(int version)
         {
-            await Task.Delay(FailureTextDuration);
+            await Task.Delay(ResultTextDuration);
             if (m_StatusVersion == version)
             {
                 SetStatusText("");
