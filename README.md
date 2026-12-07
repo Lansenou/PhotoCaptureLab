@@ -73,16 +73,13 @@ var capture = new ResilientPhotoCapture
         giveUpAfter: TimeSpan.FromSeconds(10), ct, p => loaderBar.fillAmount = p),
     MixedRealityCaptureWait = TimeSpan.FromSeconds(3),
 };
-capture.StageChanged += stage => statusText.text = stage.ToDisplayText();
+// Stage texts while it runs, then "" after a photo, or the failure text for
+// FailureTextDuration (default 2 s) and then "".
+capture.StatusTextChanged += text => statusText.text = text;
 
 using (var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
 using (var result = await capture.CaptureAsync(ResilientPhotoCapture.DefaultParameters, cancellationToken: cancel.Token))
 {
-    statusText.text = result.Captured ? "" : result.Outcome.ToDisplayText();
-    if (!result.Captured)
-    {
-        _ = ClearAfter(statusText.text, TimeSpan.FromSeconds(2));
-    }
     switch (result.Status)
     {
         case CaptureStatus.Captured: Show(result.Texture); break;
@@ -98,23 +95,14 @@ using (var result = await capture.CaptureAsync(ResilientPhotoCapture.DefaultPara
 }
 ```
 
-```csharp
-// A failure message stays for 2 s, unless a newer capture has replaced it.
-async Task ClearAfter(string shown, TimeSpan linger)
-{
-    await Task.Delay(linger);
-    if (statusText.text == shown)
-    {
-        statusText.text = "";
-    }
-}
-```
+Subscribe once, right after creating the `ResilientPhotoCapture` (for example
+in `Awake`); every capture on that instance then updates the text. Show players
+`StatusTextChanged`, not `Log`: `Log` (default `Debug.Log`) is developer
+diagnostics with HRESULTs and native state. `Debug.Log(result.Outcome)` gives
+the same detail for one capture. `StageChanged` gives the raw `CaptureStage`
+if you want your own wording (`stage.ToDisplayText()` is the built-in one).
 
-Show players `ToDisplayText()`, not `Log`: `Log` (default `Debug.Log`) is
-developer diagnostics with HRESULTs and native state. `Debug.Log(result.Outcome)`
-gives the same detail for one capture.
-
-`StageChanged` and `Settle` are the only delegates left: they report progress
+`StageChanged`, `StatusTextChanged` and `Settle` are the only delegates left: they report progress
 and decide when to shoot while the capture runs, so they cannot be part of the
 final result.
 

@@ -54,6 +54,8 @@ namespace PhotoCaptureLab
             var mainThread = System.Threading.Thread.CurrentThread.ManagedThreadId;
             m_Resilient.StageChanged += stage =>
                 Print($"stage {stage} \"{stage.ToDisplayText()}\" mainThread={System.Threading.Thread.CurrentThread.ManagedThreadId == mainThread}");
+            m_Resilient.StatusTextChanged += text =>
+                Print($"status text \"{text}\" mainThread={System.Threading.Thread.CurrentThread.ManagedThreadId == mainThread}");
             if (float.TryParse(Arg("-pclSettleSeconds"), out var settle))
             {
                 m_Resilient.SettleTime = TimeSpan.FromSeconds(settle);

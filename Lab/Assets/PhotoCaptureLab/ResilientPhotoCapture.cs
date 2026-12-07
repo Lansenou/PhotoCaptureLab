@@ -195,6 +195,21 @@ namespace PhotoCaptureLab
         /// </summary>
         public event Action<CaptureStage> StageChanged;
 
+        /// <summary>
+        /// Player-facing status for a text field: each stage's ToDisplayText while the capture runs,
+        /// then "" after a photo, or the failure's ToDisplayText, cleared to "" after
+        /// FailureTextDuration unless a newer capture has changed it. Raised on the calling thread.
+        /// </summary>
+        public event Action<string> StatusTextChanged;
+
+        /// <summary>The text StatusTextChanged last raised; "" when idle.</summary>
+        public string StatusText { get; private set; } = "";
+
+        /// <summary>How long a failure stays in StatusText. Zero keeps it until the next capture.</summary>
+        public TimeSpan FailureTextDuration = TimeSpan.FromSeconds(2);
+
+        int m_StatusVersion;
+
         /// <summary>Highest supported resolution, BGRA32, no holograms.</summary>
         public static CameraParameters DefaultParameters => new CameraParameters { hologramOpacity = 0f, pixelFormat = CapturePixelFormat.BGRA32 };
 
@@ -225,12 +240,15 @@ namespace PhotoCaptureLab
             catch (OperationCanceledException)
             {
                 Report(CaptureStage.Done);
-                return new CaptureResult(new CaptureOutcome
+                var canceled = new CaptureResult(new CaptureOutcome
                 {
                     Status = CaptureStatus.Canceled, Parameters = parameters, Detail = "canceled while waiting for the previous capture",
                 });
+                ShowResult(canceled.Outcome);
+                return canceled;
             }
             var result = new CaptureResult(new CaptureOutcome { Parameters = parameters });
+            var completed = false;
             try
             {
                 await CaptureLockedAsync(result, parameters, showHolograms, texture, cancellationToken);
@@ -240,12 +258,14 @@ namespace PhotoCaptureLab
                 {
                     outcome.AddDetail("camera also in use by " + outcome.OtherCameraApps);
                 }
+                completed = true;
                 return result;
             }
             finally
             {
                 s_Gate.Release();
                 Report(CaptureStage.Done);
+                ShowResult(completed ? result.Outcome : null);
             }
         }
 
@@ -514,6 +534,53 @@ namespace PhotoCaptureLab
             {
                 Log($"[PhotoCapture] StageChanged handler threw {e}");
             }
+            if (stage != CaptureStage.Done)
+            {
+                SetStatusText(stage.ToDisplayText());
+            }
+        }
+
+        /// <summary>Empty after a photo; the failure text, cleared after FailureTextDuration, otherwise.</summary>
+        void ShowResult(CaptureOutcome outcome)
+        {
+            if (outcome == null || outcome.Status == CaptureStatus.Captured)
+            {
+                SetStatusText("");
+                return;
+            }
+            var version = SetStatusText(outcome.ToDisplayText());
+            if (FailureTextDuration > TimeSpan.Zero)
+            {
+                ClearStatusTextAfterAsync(version);
+            }
+        }
+
+        async void ClearStatusTextAfterAsync(int version)
+        {
+            await Task.Delay(FailureTextDuration);
+            if (m_StatusVersion == version)
+            {
+                SetStatusText("");
+            }
+        }
+
+        int SetStatusText(string text)
+        {
+            m_StatusVersion++;
+            if (text == StatusText)
+            {
+                return m_StatusVersion;
+            }
+            StatusText = text;
+            try
+            {
+                StatusTextChanged?.Invoke(text);
+            }
+            catch (Exception e)
+            {
+                Log($"[PhotoCapture] StatusTextChanged handler threw {e}");
+            }
+            return m_StatusVersion;
         }
 
         void UploadTexture(CaptureResult result, CameraParameters parameters, Texture2D texture)
