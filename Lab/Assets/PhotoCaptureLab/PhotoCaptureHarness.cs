@@ -13,7 +13,7 @@ namespace PhotoCaptureLab
     ///   -pclScenario naive|resilient|retry   run once at startup (retry loops until a photo lands)
     ///   -pclScenario selftest                camera-free check of the decoded state machine (needs CreateAsync to call back)
     ///   -pclRepair 0|1                       resilient repair of poisoned native state (default 1)
-    ///   -pclSkipInUse 0|1                    resilient skip while Windows reports another app on the camera (default 1)
+    ///   -pclSkipInUse 0|1                    resilient skip while Windows reports another app on the camera (default 0)
     ///   -pclRetrySeconds N                   retry interval (default 5)
     ///   -pclSettleSeconds N                  resilient wait between start and take (default 0)
     ///   -pclSteadySeconds N                  resilient Settle on a simulated head held still for N s (2 deg, 3 cm, give up at 10 s)
@@ -22,7 +22,9 @@ namespace PhotoCaptureLab
     ///   -pclMrcBefore N                      simulate system MRC recording at startup, stopping after N s
     ///   -pclMrcWait N                        resilient MixedRealityCaptureWait (default 0)
     ///   -pclMrcDuring Stage                  simulate system MRC starting when the capture reaches Stage
-    ///   -pclRetries N                        resilient RetriesAfterInterruption (default 1)
+    ///   -pclRetries N                        resilient Retries (default 3)
+    ///   -pclCancelOnMrc 0|1                  resilient CancelWhenMixedRealityCaptureStarts (default 0)
+    ///   -pclSkipMrc 0|1                      resilient SkipWhenMixedRealityCaptureRecording (default 0)
     ///   -pclStartDelay N                     resilient: wait N s before the first capture
     ///   -pclRepeat N                         resilient: capture N times, 3 s apart (default 1)
     ///   -pclQuitAfter N                      quit after N seconds
@@ -72,7 +74,7 @@ namespace PhotoCaptureLab
             }
             if (int.TryParse(Arg("-pclRetries"), out var retries))
             {
-                m_Resilient.RetriesAfterInterruption = retries;
+                m_Resilient.Retries = retries;
             }
             if (Enum.TryParse<CaptureStage>(Arg("-pclMrcDuring"), out var mrcDuring))
             {
@@ -92,6 +94,8 @@ namespace PhotoCaptureLab
             Print("camera in use by: [" + string.Join(", ", CameraUsage.OtherAppsUsingCamera()) + "]");
             m_Resilient.RepairNativeState = Arg("-pclRepair") != "0";
             m_Resilient.SkipWhenCameraInUse = Arg("-pclSkipInUse") == "1";
+            m_Resilient.CancelWhenMixedRealityCaptureStarts = Arg("-pclCancelOnMrc") == "1";
+            m_Resilient.SkipWhenMixedRealityCaptureRecording = Arg("-pclSkipMrc") == "1";
             if (float.TryParse(Arg("-pclRetrySeconds"), out var seconds))
             {
                 m_RetrySeconds = seconds;
@@ -293,6 +297,41 @@ namespace PhotoCaptureLab
         }
 
         /// <summary>Mean Rec. 601 luma, 0-255, of every 16th BGRA32 pixel; -1 for other formats.</summary>
+        /// <summary>"same", "flipped" (texture rows bottom-up), or "different" with byte ranges, comparing BGRA32 rows.</summary>
+        static string CompareRows(Texture2D texture, List<byte> frame)
+        {
+            if (texture == null)
+            {
+                return "none";
+            }
+            var pixels = texture.GetRawTextureData<byte>();
+            if (pixels.Length != frame.Count)
+            {
+                return $"sizes {pixels.Length}/{frame.Count}";
+            }
+            int stride = texture.width * 4, rows = texture.height;
+            bool same = true, flipped = true;
+            for (var y = 0; y < rows && (same || flipped); y += 7)
+            {
+                for (var x = 0; x < stride; x += 52)
+                {
+                    same &= pixels[y * stride + x] == frame[y * stride + x];
+                    flipped &= pixels[y * stride + x] == frame[(rows - 1 - y) * stride + x];
+                }
+            }
+            if (same || flipped)
+            {
+                return same ? "same" : "flipped";
+            }
+            byte tMin = 255, tMax = 0, fMin = 255, fMax = 0;
+            for (var i = 0; i < frame.Count; i += 4096)
+            {
+                tMin = Math.Min(tMin, pixels[i]); tMax = Math.Max(tMax, pixels[i]);
+                fMin = Math.Min(fMin, frame[i]); fMax = Math.Max(fMax, frame[i]);
+            }
+            return $"different texture=[{tMin}..{tMax}] frame=[{fMin}..{fMax}]";
+        }
+
         static double MeanLuma(PhotoCaptureFrame frame)
         {
             if (frame.pixelFormat != CapturePixelFormat.BGRA32)
@@ -328,13 +367,16 @@ namespace PhotoCaptureLab
             }
             var pose = frame.hasLocationData && frame.TryGetCameraToWorldMatrix(out var cameraToWorld) ? cameraToWorld.ToString("F3") : "none";
             var texture = result.Texture != null ? $"{result.Texture.width}x{result.Texture.height}" : "none";
-            var again = new Texture2D(2, 2, TextureFormat.BGRA32, false);
+            var parameters = result.Outcome.Parameters;
+            var again = new Texture2D(parameters.cameraResolutionWidth, parameters.cameraResolutionHeight, TextureFormat.BGRA32, false);
             try
             {
                 frame.UploadImageDataToTexture(again);
                 var same = result.Texture != null && again.GetRawTextureData<byte>().SequenceEqual(result.Texture.GetRawTextureData<byte>());
+                var bytes = new List<byte>(frame.dataLength);
+                frame.CopyRawImageDataIntoBuffer(bytes);
                 Print($"frame after stop: texture={texture} format={frame.pixelFormat} bytes={frame.dataLength} cameraToWorld={pose} " +
-                    $"meanLuma={MeanLuma(frame):F1} reupload={again.width}x{again.height} sameAsTexture={same}");
+                    $"meanLuma={MeanLuma(frame):F1} reupload={again.width}x{again.height} sameAsTexture={same} textureVsFrame={CompareRows(result.Texture, bytes)}");
             }
             finally
             {

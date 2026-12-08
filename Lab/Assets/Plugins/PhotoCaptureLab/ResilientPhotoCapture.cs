@@ -19,8 +19,8 @@ namespace PhotoCaptureLab
         NotSteady,
         /// <summary>
         /// System Mixed Reality Capture started before the photo arrived (CancelWhenMixedRealityCaptureStarts);
-        /// photo mode was stopped without a photo, and every retry (RetriesAfterInterruption) was
-        /// interrupted too. CaptureOutcome.MixedRealityCapture names the stages.
+        /// photo mode was stopped without a photo, and the retries (Retries) were interrupted too.
+        /// CaptureOutcome.MixedRealityCapture names the stages.
         /// </summary>
         Interrupted,
     }
@@ -32,7 +32,7 @@ namespace PhotoCaptureLab
         CheckingNativeState,
         CheckingCameraUsage,
         WaitingForMixedRealityCapture,
-        /// <summary>Mixed Reality Capture interrupted the previous attempt; waiting RetryDelayAfterInterruption.</summary>
+        /// <summary>The previous attempt failed with CameraUnavailable, Timeout or Interrupted; waiting RetryDelay.</summary>
         WaitingToRetry,
         Creating,
         StartingPhotoMode,
@@ -66,13 +66,19 @@ namespace PhotoCaptureLab
         /// </summary>
         public string OtherCameraApps;
 
-        /// <summary>1, plus one for each retry after a Mixed Reality Capture interruption.</summary>
+        /// <summary>1, plus one for each retry (ResilientPhotoCapture.Retries).</summary>
         public int Attempts = 1;
+
+        /// <summary>The statuses of the earlier attempts, for example "Timeout, Interrupted"; null without retries.</summary>
+        public string RetriedAfter;
         public string Detail;
+
+        /// <summary>A SkipWhen... setting refused to open the camera; such a result is not retried.</summary>
+        internal bool Refused;
 
         public override string ToString() =>
             $"{Status} {Parameters.cameraResolutionWidth}x{Parameters.cameraResolutionHeight} {Parameters.pixelFormat} start={Hr.Describe(StartHResult)} capture={Hr.Describe(CaptureHResult)} stop={Hr.Describe(StopHResult)}"
-            + (Attempts > 1 ? $" attempts={Attempts}" : "")
+            + (Attempts > 1 ? $" attempts={Attempts} retried-after=[{RetriedAfter}]" : "")
             + (RepairedNativeState ? " repaired-native-state" : "") + (MixedRealityCapture != null ? " mrc=[" + MixedRealityCapture + "]" : "")
             + (OtherCameraApps != null ? " others=[" + OtherCameraApps + "]" : "") + (Detail != null ? " " + Detail : "");
 
@@ -103,7 +109,8 @@ namespace PhotoCaptureLab
         /// CopyRawImageDataIntoBuffer, TryGetCameraToWorldMatrix, TryGetProjectionMatrix and
         /// UploadImageDataToTexture work until this result is disposed. The native frame holds its
         /// own reference to the image buffer and copies of the matrices, released only by
-        /// PhotoCaptureFrame.Dispose (UnityPlayer disassembly; not yet checked on a live camera).
+        /// PhotoCaptureFrame.Dispose (UnityPlayer disassembly; on a C920 all 14155776 bytes and a
+        /// second upload still matched after stop and dispose).
         /// </summary>
         public PhotoCaptureFrame Frame { get; internal set; }
 
@@ -134,12 +141,13 @@ namespace PhotoCaptureLab
     ///   unless s_PhotoModeState is Started;
     /// - after Dispose, a poisoned global state is reported, and repaired when
     ///   RepairNativeState is true and PhotoCaptureNativeState supports this Unity build.
-    /// Call again later to retry; a repaired process behaves like a fresh one.
+    /// - CameraUnavailable, Timeout and Interrupted are retried (Retries); a repaired process
+    ///   behaves like a fresh one.
     ///
-    /// Timeouts: CallbackTimeout bounds each native callback. For a limit on the whole capture,
-    /// pass a CancellationToken, for example new CancellationTokenSource(TimeSpan.FromSeconds(15)).Token.
-    /// Cancellation returns Canceled at the next callback; photo mode is still stopped and the
-    /// instance disposed, each under CallbackTimeout.
+    /// Timeouts: CallbackTimeout bounds each native callback, StopTimeout the stop. For a limit on
+    /// the whole capture, retries included, pass a CancellationToken, for example
+    /// new CancellationTokenSource(TimeSpan.FromSeconds(30)).Token. Cancellation returns Canceled
+    /// at the next callback; photo mode is still stopped and the instance disposed.
     /// </summary>
     public sealed class ResilientPhotoCapture
     {
@@ -155,10 +163,18 @@ namespace PhotoCaptureLab
 
         /// <summary>
         /// UWP: wait up to MixedRealityCaptureWait for system Mixed Reality Capture to stop, then
-        /// return CameraUnavailable without opening the camera.
+        /// return CameraUnavailable without opening the camera. Off by default: HoloLens 2 shares the
+        /// camera between an app and MRC, so the capture runs next to the recording or stream.
         /// </summary>
-        public bool SkipWhenMixedRealityCaptureRecording = true;
+        public bool SkipWhenMixedRealityCaptureRecording;
         public TimeSpan CallbackTimeout = TimeSpan.FromSeconds(10);
+
+        /// <summary>
+        /// Wait for StopPhotoModeAsync before disposing anyway. A C920 stops in about 10 ms; after
+        /// another app took the camera the stop callback never arrived, and the native state left
+        /// behind is repaired before the next attempt.
+        /// </summary>
+        public TimeSpan StopTimeout = TimeSpan.FromSeconds(3);
 
         /// <summary>
         /// Wait between a successful StartPhotoModeAsync and TakePhotoAsync, so exposure, focus and
@@ -184,22 +200,38 @@ namespace PhotoCaptureLab
 
         /// <summary>
         /// UWP: when system Mixed Reality Capture starts between Creating and the photo arriving, stop
-        /// photo mode and return Interrupted instead of risking a hung callback. Ignored when
-        /// showHolograms is true, because that photo is itself composed by MRC and might be what
-        /// AppCapture reports; such changes are only recorded in CaptureOutcome.MixedRealityCapture.
+        /// photo mode and return Interrupted, which Retries then retries. Off by default: the capture
+        /// keeps going next to the new stream, and stopping photo mode while a Device Portal stream
+        /// started is what hung StopPhotoModeAsync in 0.7.0. Ignored when showHolograms is true,
+        /// because that photo is itself composed by MRC and might be what AppCapture reports.
         /// </summary>
-        public bool CancelWhenMixedRealityCaptureStarts = true;
+        public bool CancelWhenMixedRealityCaptureStarts;
 
         /// <summary>
-        /// UWP: after Mixed Reality Capture interrupted a capture, try again this many times, each
-        /// after RetryDelayAfterInterruption. A retry runs next to the stream: it neither refuses nor
-        /// waits for MRC that is already recording, and only a new MRC start interrupts it again.
-        /// Zero returns Interrupted at once. CaptureOutcome.Attempts counts the tries.
+        /// Try again this many times after a transient failure: CameraUnavailable, Timeout or
+        /// Interrupted, for example while another app or an MRC stream is starting or shutting down.
+        /// A refusal by SkipWhenCameraInUse or SkipWhenMixedRealityCaptureRecording is final. Each
+        /// retry waits RetryDelay first; CaptureOutcome.Attempts counts the tries. To bound the
+        /// total time, pass a CancellationToken. Zero returns the first failure.
         /// </summary>
-        public int RetriesAfterInterruption = 1;
+        public int Retries = 3;
 
-        /// <summary>Time for a just-started MRC stream to take the camera before the retry opens it.</summary>
-        public TimeSpan RetryDelayAfterInterruption = TimeSpan.FromSeconds(1);
+        /// <summary>Wait before each retry, so a camera that is being released or taken can settle.</summary>
+        public TimeSpan RetryDelay = TimeSpan.FromSeconds(1);
+
+        [Obsolete("Renamed to Retries; it now covers every transient failure.")]
+        public int RetriesAfterInterruption
+        {
+            get => Retries;
+            set => Retries = value;
+        }
+
+        [Obsolete("Renamed to RetryDelay.")]
+        public TimeSpan RetryDelayAfterInterruption
+        {
+            get => RetryDelay;
+            set => RetryDelay = value;
+        }
 
         /// <summary>Upload BGRA32 photos into CaptureResult.Texture. Turn off when you only read Frame.</summary>
         public bool UploadToTexture = true;
@@ -277,9 +309,9 @@ namespace PhotoCaptureLab
             try
             {
                 await CaptureLockedAsync(result, parameters, showHolograms, texture, false, cancellationToken);
-                while (result.Outcome.Status == CaptureStatus.Interrupted && result.Outcome.Attempts <= RetriesAfterInterruption)
+                while (ShouldRetry(result.Outcome, cancellationToken))
                 {
-                    result = await RetryAfterInterruptionAsync(result, parameters, showHolograms, texture, cancellationToken);
+                    result = await RetryAsync(result, parameters, showHolograms, texture, cancellationToken);
                 }
                 var outcome = result.Outcome;
                 if (outcome.OtherCameraApps != null && !SkipWhenCameraInUse
@@ -298,32 +330,37 @@ namespace PhotoCaptureLab
             }
         }
 
-        async Task<CaptureResult> RetryAfterInterruptionAsync(CaptureResult interrupted, CameraParameters parameters, bool showHolograms,
+        bool ShouldRetry(CaptureOutcome outcome, CancellationToken cancellationToken) =>
+            outcome.Attempts <= Retries && !outcome.Refused && !cancellationToken.IsCancellationRequested
+            && (outcome.Status == CaptureStatus.CameraUnavailable || outcome.Status == CaptureStatus.Timeout
+                || outcome.Status == CaptureStatus.Interrupted);
+
+        async Task<CaptureResult> RetryAsync(CaptureResult failed, CameraParameters parameters, bool showHolograms,
             Texture2D texture, CancellationToken cancellationToken)
         {
-            var previous = interrupted.Outcome;
+            var previous = failed.Outcome;
             Report(CaptureStage.WaitingToRetry);
-            Log($"[PhotoCapture] interrupted by Mixed Reality Capture; retrying in {RetryDelayAfterInterruption.TotalSeconds:0.#} s");
+            Log($"[PhotoCapture] attempt {previous.Attempts} {previous.Status}: {previous.Detail}; retrying in {RetryDelay.TotalSeconds:0.#} s");
             try
             {
-                await Task.Delay(RetryDelayAfterInterruption, cancellationToken);
+                await Task.Delay(RetryDelay, cancellationToken);
             }
             catch (OperationCanceledException)
             {
-                previous.Status = CaptureStatus.Canceled;
                 previous.AddDetail("canceled while waiting to retry");
-                return interrupted;
+                return failed;
             }
             var retry = new CaptureResult(new CaptureOutcome
             {
                 Parameters = parameters, Attempts = previous.Attempts + 1, MixedRealityCapture = previous.MixedRealityCapture,
+                RepairedNativeState = previous.RepairedNativeState,
+                RetriedAfter = previous.RetriedAfter == null ? previous.Status.ToString() : previous.RetriedAfter + ", " + previous.Status,
             });
-            retry.Outcome.NoteMixedRealityCapture($"attempt {retry.Outcome.Attempts}");
             await CaptureLockedAsync(retry, parameters, showHolograms, texture, true, cancellationToken);
             return retry;
         }
 
-        /// <param name="retrying">A retry after an interruption: MRC that is already recording is only noted.</param>
+        /// <param name="retrying">A retry: MRC that is already recording is only noted.</param>
         async Task CaptureLockedAsync(CaptureResult result, CameraParameters parameters, bool showHolograms, Texture2D texture,
             bool retrying, CancellationToken cancellationToken)
         {
@@ -345,6 +382,7 @@ namespace PhotoCaptureLab
                 outcome.OtherCameraApps = string.Join(", ", users);
                 if (SkipWhenCameraInUse)
                 {
+                    outcome.Refused = true;
                     outcome.Status = CaptureStatus.CameraUnavailable;
                     outcome.Detail = "in use by " + outcome.OtherCameraApps;
                     return;
@@ -358,7 +396,8 @@ namespace PhotoCaptureLab
                     return;
                 }
             }
-            else if (await MixedRealityCaptureMonitor.GetStateAsync() == MixedRealityCaptureState.Recording)
+            else if ((SkipWhenMixedRealityCaptureRecording || CancelWhenMixedRealityCaptureStarts)
+                && await MixedRealityCaptureMonitor.GetStateAsync() == MixedRealityCaptureState.Recording)
             {
                 outcome.NoteMixedRealityCapture("recording before create");
             }
@@ -438,6 +477,7 @@ namespace PhotoCaptureLab
                     return true;
                 }
             }
+            outcome.Refused = true;
             outcome.Status = CaptureStatus.CameraUnavailable;
             outcome.Detail = "Mixed Reality Capture is recording";
             return false;
@@ -539,7 +579,7 @@ namespace PhotoCaptureLab
                     {
                         Report(CaptureStage.StoppingPhotoMode);
                         var stop = await Callback<PhotoCapture.PhotoCaptureResult>(
-                            done => capture.StopPhotoModeAsync(r => done(r)), "StopPhotoModeAsync", CancellationToken.None);
+                            done => capture.StopPhotoModeAsync(r => done(r)), "StopPhotoModeAsync", StopTimeout, CancellationToken.None);
                         outcome.StopHResult = stop.hResult;
                     }
                     catch (TimeoutException e)
@@ -650,9 +690,15 @@ namespace PhotoCaptureLab
                 result.Outcome.AddDetail($"no Texture: UploadImageDataToTexture needs BGRA32, not {parameters.pixelFormat}");
                 return;
             }
-            var target = texture != null ? texture : new Texture2D(2, 2, TextureFormat.BGRA32, false);
+            // UploadImageDataToTexture does not resize: on Windows D3D12 a 2x2 texture stayed 2x2.
+            int width = parameters.cameraResolutionWidth, height = parameters.cameraResolutionHeight;
+            var target = texture != null ? texture : new Texture2D(width, height, TextureFormat.BGRA32, false);
             try
             {
+                if (target.width != width || target.height != height || target.format != TextureFormat.BGRA32)
+                {
+                    target.Reinitialize(width, height, TextureFormat.BGRA32, false);
+                }
                 result.Frame.UploadImageDataToTexture(target);
                 result.Texture = target;
             }
@@ -672,13 +718,16 @@ namespace PhotoCaptureLab
             outcome.Detail = e.Message;
         }
 
-        async Task<T> Callback<T>(Action<Action<T>> begin, string operation, CancellationToken cancellationToken)
+        Task<T> Callback<T>(Action<Action<T>> begin, string operation, CancellationToken cancellationToken) =>
+            Callback(begin, operation, CallbackTimeout, cancellationToken);
+
+        async Task<T> Callback<T>(Action<Action<T>> begin, string operation, TimeSpan timeout, CancellationToken cancellationToken)
         {
             var tcs = new TaskCompletionSource<T>();
             begin(result => tcs.TrySetResult(result));
             using (var delay = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
-                if (await Task.WhenAny(tcs.Task, Task.Delay(CallbackTimeout, delay.Token)) == tcs.Task)
+                if (await Task.WhenAny(tcs.Task, Task.Delay(timeout, delay.Token)) == tcs.Task)
                 {
                     delay.Cancel();
                     return tcs.Task.Result;
@@ -688,7 +737,7 @@ namespace PhotoCaptureLab
             {
                 throw new OperationCanceledException($"{operation} canceled before its callback arrived", cancellationToken);
             }
-            throw new TimeoutException($"{operation} callback did not arrive within {CallbackTimeout.TotalSeconds:0} s");
+            throw new TimeoutException($"{operation} callback did not arrive within {timeout.TotalSeconds:0.#} s");
         }
     }
 

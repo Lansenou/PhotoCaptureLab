@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.0
+
+- A photo with no fuss by default. `SkipWhenMixedRealityCaptureRecording` and
+  `CancelWhenMixedRealityCaptureStarts` now default to off, so a running or
+  starting MRC stream neither refuses nor stops a capture.
+- `Retries` (default 3) and `RetryDelay` (1 s) retry every transient failure:
+  `CameraUnavailable`, `Timeout` and `Interrupted`. Refusals you opt into are
+  final. `RetriesAfterInterruption` and `RetryDelayAfterInterruption` are
+  obsolete aliases. New `CaptureOutcome.RetriedAfter`.
+- `StopTimeout` (default 3 s) replaces `CallbackTimeout` for the stop: after
+  another app took the camera the stop never called back, which kept
+  "Stopping the camera..." up for 10 s.
+- Fixed: `Texture` was 2x2. `UploadImageDataToTexture` does not resize, so the
+  texture is now created at the photo size, and a passed-in texture is
+  reinitialized when its size or format differs.
+
 ## 0.8.0
 
 - Installable as a UPM package, `com.lansenou.photocapturelab`: by git URL or

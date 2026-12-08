@@ -5,7 +5,7 @@ HoloLens:
 
 - it times out lost callbacks;
 - it repairs the native state a failed capture leaves behind;
-- it retries after a Mixed Reality Capture stream takes the camera;
+- it retries while another app or a Mixed Reality Capture stream holds the camera;
 - one async call returns the outcome, the frame and the texture.
 
 ```csharp

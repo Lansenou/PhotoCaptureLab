@@ -10,8 +10,8 @@ The library is the UPM package `com.lansenou.photocapturelab` (MIT). Install it
 one of three ways:
 
 - **Git URL.** Package Manager, `+`, "Install package from git URL...":
-  `https://github.com/Lansenou/PhotoCaptureLab.git?path=/Lab/Assets/Plugins/PhotoCaptureLab#v0.8.0`.
-  Drop `#v0.8.0` to follow `main`.
+  `https://github.com/Lansenou/PhotoCaptureLab.git?path=/Lab/Assets/Plugins/PhotoCaptureLab#v0.9.0`.
+  Drop `#v0.9.0` to follow `main`.
 - **Scoped registry.** Project Settings, Package Manager, add a scoped registry
   with URL `https://unity.lansenou.com` and scope `com.lansenou`, then install
   "PhotoCaptureLab" from "My Registries". In `Packages/manifest.json` that is:
@@ -20,7 +20,7 @@ one of three ways:
   "scopedRegistries": [
     { "name": "Lansenou", "url": "https://unity.lansenou.com", "scopes": ["com.lansenou"] }
   ],
-  "dependencies": { "com.lansenou.photocapturelab": "0.8.0" }
+  "dependencies": { "com.lansenou.photocapturelab": "0.9.0" }
   ```
 
 - **unitypackage.** Import a release `.unitypackage`; the scripts land in
@@ -98,21 +98,20 @@ var capture = new ResilientPhotoCapture
     Settle = ct => HeadSteadiness.WaitUntilSteadyAsync(Camera.main.transform,
         TimeSpan.FromSeconds(3), maxDegrees: 2f, maxMeters: 0.02f,
         giveUpAfter: TimeSpan.FromSeconds(10), ct, p => loaderBar.fillAmount = p),
-    MixedRealityCaptureWait = TimeSpan.FromSeconds(3),
 };
 // Stage texts while it runs, then "Done" or the failure text for
 // ResultTextDuration (default 2 s), then "".
 capture.StatusTextChanged += text => statusText.text = text;
 
-using (var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+using (var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(60))) // retries included
 using (var result = await capture.CaptureAsync(ResilientPhotoCapture.DefaultParameters, cancellationToken: cancel.Token))
 {
     switch (result.Status)
     {
         case CaptureStatus.Captured: Show(result.Texture); break;
-        case CaptureStatus.CameraUnavailable: // another app or MRC has the camera; see Outcome.OtherCameraApps
-        case CaptureStatus.Interrupted:       // MRC started before the photo, also on the retry
-        case CaptureStatus.Timeout:           // retry later; the stuck state is already repaired
+        case CaptureStatus.CameraUnavailable: // still busy after every retry; see Outcome.OtherCameraApps
+        case CaptureStatus.Timeout:
+        case CaptureStatus.Canceled:          // the 60 s ran out
         case CaptureStatus.NotSteady:
             break;
         case CaptureStatus.SubsystemPoisoned: // repair off or unsupported: restart the app
@@ -129,17 +128,31 @@ diagnostics with HRESULTs and native state. `Debug.Log(result.Outcome)` gives
 the same detail for one capture. `StageChanged` gives the raw `CaptureStage`
 if you want your own wording (`stage.ToDisplayText()` is the built-in one).
 
-When Mixed Reality Capture starts mid-capture (Start menu, voice, or a Device
-Portal live stream), photo mode stops without a photo. The wrapper then shows
-"A mixed reality stream started. Trying again...", waits
-`RetryDelayAfterInterruption` (1 s) and captures again next to the running
-stream, up to `RetriesAfterInterruption` times (default 1; 0 returns
-`Interrupted` at once). The retry does not refuse or wait for MRC that is
-already recording; only a new MRC start interrupts it. `Outcome.Attempts`
-counts the tries. Microsoft's HoloLens 2 docs say an app that takes the camera
-exclusively makes MRC stop using it, and MRC that starts while an app holds it
-runs read-only; which of these happens to the stream during the retry depends
-on how Unity opens the camera. This path has not been tested on a device yet.
+### A photo with no fuss
+
+By default `CaptureAsync` asks for a photo and keeps at it until it has one:
+
+- It does not refuse because another app or a Mixed Reality Capture recording
+  or stream is using the camera, and it does not stop when MRC starts
+  mid-capture. Windows Frame Server and HoloLens 2 share the camera.
+- A transient failure (`CameraUnavailable`, `Timeout`, `Interrupted`) shows
+  "The camera is busy. Trying again...", waits `RetryDelay` (1 s) and tries
+  again, up to `Retries` times (default 3). `Outcome.Attempts` and
+  `Outcome.RetriedAfter` say what happened.
+- A stop that does not call back is abandoned after `StopTimeout` (3 s), not
+  `CallbackTimeout`; the stuck native state is repaired before the next try.
+
+Measured with a C920 while the Windows Camera app held it: closing the Camera
+app 8 s into the request gave the photo on attempt 3 after 49 s; holding it for
+30 s gave the photo on attempt 4 after 53 s. The first attempt after the
+Camera app closed still timed out both times. Without contention a photo takes
+4 to 5 s, and stops take under 20 ms.
+
+To opt back into the old checks, set `SkipWhenCameraInUse`,
+`SkipWhenMixedRealityCaptureRecording` (with `MixedRealityCaptureWait`) or
+`CancelWhenMixedRealityCaptureStarts`. Their refusals are final and not
+retried. The MRC paths are tested with a simulated AppCapture state on Win64,
+not yet on a HoloLens.
 
 `StageChanged`, `StatusTextChanged` and `Settle` are the only delegates left: they report progress
 and decide when to shoot while the capture runs, so they cannot be part of the
@@ -157,7 +170,10 @@ restarts:
 
 ## Root cause
 
-Confirmed by disassembly with Unity's public PDBs, not yet by a live camera run.
+Found by disassembly with Unity's public PDBs. Seen live on 6000.3.28f1 Win64
+with a C920: while the Windows Camera app held it, `TakePhotoAsync` and
+`StopPhotoModeAsync` never called back, the state was left stuck, and after
+the repair the next capture took a photo.
 
 The managed class only holds a native pointer. Photo mode lives in two
 process-global natives in `PlatformDependent/Win/Webcam/PhotoCapture.cpp`:
@@ -205,12 +221,16 @@ The library is in `Lab/Assets/Plugins/PhotoCaptureLab`, with
   times out every callback, stops only after a successful start, decodes
   HRESULTs, and checks for and repairs the stuck state after `Dispose`.
   `StageChanged` reports each step (`Creating`, `StartingPhotoMode`,
-  `Settling`, `TakingPhoto`, ... `Done`) on the calling thread, so a call from
+  `Settling`, `TakingPhoto`, ... `Done`, plus `WaitingToRetry`) on the calling thread, so a call from
   Unity's main thread can set UI text directly. `SettleTime` (default 0) waits
   between a successful start and the photo. `Settle`, when set, replaces it
   with your own check; returning false stops photo mode and reports
   `NotSteady`. `CallbackTimeout` bounds each
-  native callback; pass a `CancellationToken` to bound the whole capture.
+  native callback and `StopTimeout` the stop; pass a `CancellationToken` to
+  bound the whole capture, retries included. The texture is sized to the photo
+  (a passed-in texture is reinitialized if needed), because
+  `UploadImageDataToTexture` does not resize: a 2x2 texture stayed 2x2 on D3D12.
+  Its rows are bottom-up, so it is the frame flipped vertically.
 - `PhotoCaptureNativeState.cs`: reads the two globals, and writes state 3 only
   when no instance owns photo mode and the state is not idle.
 - `PhotoCaptureGuardScan.cs`: finds the two globals in the loaded Unity module,
@@ -231,11 +251,13 @@ The library is in `Lab/Assets/Plugins/PhotoCaptureLab`, with
   continuous turn returned `NotSteady` at 10 s.
 - `MixedRealityCaptureMonitor.cs`: HoloLens (UWP) listener on
   `Windows.Media.Capture.AppCapture`, which reports system Mixed Reality Capture:
-  Start menu, voice, Device Portal live stream, Miracast. With
-  `SkipWhenMixedRealityCaptureRecording` (default on), the wrapper waits up to `MixedRealityCaptureWait` for
-  MRC to stop, then reports `CameraUnavailable`. MRC starting between `Creating`
-  and the photo stops photo mode and returns `Interrupted`
-  (`CancelWhenMixedRealityCaptureStarts`); every change is recorded with its
+  Start menu, voice, Device Portal live stream, Miracast. It only runs when an
+  MRC option is on (both default off). With
+  `SkipWhenMixedRealityCaptureRecording`, the wrapper waits up to `MixedRealityCaptureWait` for
+  MRC to stop, then reports `CameraUnavailable`. With
+  `CancelWhenMixedRealityCaptureStarts`, MRC starting between `Creating`
+  and the photo stops photo mode and returns `Interrupted`, which is retried;
+  every change is recorded with its
   stage in `CaptureOutcome.MixedRealityCapture`. With `showHolograms` the photo
   itself goes through MRC, so changes are only recorded. Elsewhere the state is
   `Unavailable`.
